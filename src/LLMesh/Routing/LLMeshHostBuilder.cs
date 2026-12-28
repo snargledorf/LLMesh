@@ -1,18 +1,24 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using LLMesh.Discovery;
 using LLMesh.Models;
 using LLMesh.Models.Dtos;
+using Microsoft.Extensions.Primitives;
 
 namespace LLMesh.Routing;
 
 public static class LLMeshHostBuilder
 {
+    public const string SidecarTokenHeader = "X-LLMesh-Sidecar-Token";
+
     public static HttpClient CreateDirectHttpClient()
     {
         var handler = new SocketsHttpHandler
         {
             UseProxy = false,
             AutomaticDecompression = DecompressionMethods.None,
+            ConnectTimeout = TimeSpan.FromSeconds(10),
             PooledConnectionLifetime = TimeSpan.FromMinutes(5)
         };
 
@@ -22,13 +28,18 @@ public static class LLMeshHostBuilder
         };
     }
 
-    public static HttpClient CreateProxiedHttpClient(int controlPort)
+    public static HttpClient CreateProxiedHttpClient(int controlPort, string? controlToken = null)
     {
+        var proxy = new WebProxy($"http://127.0.0.1:{controlPort}");
+        if (!string.IsNullOrEmpty(controlToken))
+            proxy.Credentials = new NetworkCredential("llmesh", controlToken);
+
         var handler = new SocketsHttpHandler
         {
-            Proxy = new WebProxy($"http://127.0.0.1:{controlPort}"),
+            Proxy = proxy,
             UseProxy = true,
             AutomaticDecompression = DecompressionMethods.None,
+            ConnectTimeout = TimeSpan.FromSeconds(10),
             PooledConnectionLifetime = TimeSpan.FromMinutes(5)
         };
 
@@ -59,6 +70,7 @@ public static class LLMeshHostBuilder
         });
 
         WebApplication app = builder.Build();
+        UseLoopbackSecurity(app);
 
         app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
@@ -93,7 +105,8 @@ public static class LLMeshHostBuilder
         int port,
         ModelCatalog catalog,
         StreamingProxyService proxyService,
-        LogLevel minimumLogLevel = LogLevel.Information)
+        LogLevel minimumLogLevel = LogLevel.Information,
+        string? requiredInboundToken = null)
     {
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -110,6 +123,7 @@ public static class LLMeshHostBuilder
         });
 
         WebApplication app = builder.Build();
+        UseLoopbackSecurity(app, requiredInboundToken);
 
         app.MapGet("/_llmesh/status", () =>
         {
@@ -133,8 +147,100 @@ public static class LLMeshHostBuilder
             proxyService.ProxyInboundLocalAsync(context, catalog, "/embeddings", ct));
 
         app.Map("/v1/{**path}", (HttpContext context, string path, CancellationToken ct) =>
-            proxyService.ProxyInboundLocalAsync(context, catalog, path, ct));
+            StreamingProxyService.WriteOpenAiErrorAsync(
+                context,
+                StatusCodes.Status404NotFound,
+                $"Route '/v1/{path}' is not supported on this mesh node.",
+                "invalid_request_error",
+                "route_not_found",
+                ct));
 
         return app;
+    }
+
+    private static void UseLoopbackSecurity(WebApplication app, string? requiredInboundToken = null)
+    {
+        byte[]? expectedTokenBytes = string.IsNullOrEmpty(requiredInboundToken)
+            ? null
+            : Encoding.UTF8.GetBytes(requiredInboundToken);
+
+        app.Use(async (HttpContext context, Func<Task> next) =>
+        {
+            if (!IsLoopbackHost(context.Request.Host.Host))
+            {
+                await StreamingProxyService.WriteOpenAiErrorAsync(
+                    context,
+                    StatusCodes.Status403Forbidden,
+                    "Forbidden: invalid Host header.",
+                    "invalid_request_error",
+                    "forbidden_host",
+                    context.RequestAborted);
+                return;
+            }
+
+            if (context.Request.Headers.TryGetValue("Origin", out StringValues originValues))
+            {
+                string? origin = originValues.FirstOrDefault();
+                if (!string.IsNullOrWhiteSpace(origin) &&
+                    (!Uri.TryCreate(origin, UriKind.Absolute, out Uri? originUri) || !IsLoopbackHost(originUri.Host)))
+                {
+                    await StreamingProxyService.WriteOpenAiErrorAsync(
+                        context,
+                        StatusCodes.Status403Forbidden,
+                        "Forbidden: cross-origin requests are not allowed.",
+                        "invalid_request_error",
+                        "forbidden_origin",
+                        context.RequestAborted);
+                    return;
+                }
+            }
+
+            if (context.Request.Headers.TryGetValue("Sec-Fetch-Site", out StringValues fetchSiteValues) &&
+                string.Equals(fetchSiteValues.FirstOrDefault(), "cross-site", StringComparison.OrdinalIgnoreCase))
+            {
+                await StreamingProxyService.WriteOpenAiErrorAsync(
+                    context,
+                    StatusCodes.Status403Forbidden,
+                    "Forbidden: cross-site requests are not allowed.",
+                    "invalid_request_error",
+                    "forbidden_cross_site",
+                    context.RequestAborted);
+                return;
+            }
+
+            if (expectedTokenBytes != null)
+            {
+                string providedToken = context.Request.Headers.TryGetValue(SidecarTokenHeader, out StringValues tokenValues)
+                    ? tokenValues.FirstOrDefault() ?? string.Empty
+                    : string.Empty;
+
+                byte[] providedBytes = Encoding.UTF8.GetBytes(providedToken);
+                if (!CryptographicOperations.FixedTimeEquals(providedBytes, expectedTokenBytes))
+                {
+                    await StreamingProxyService.WriteOpenAiErrorAsync(
+                        context,
+                        StatusCodes.Status403Forbidden,
+                        "Forbidden: missing or invalid sidecar authentication token.",
+                        "invalid_request_error",
+                        "forbidden_caller",
+                        context.RequestAborted);
+                    return;
+                }
+            }
+
+            await next();
+        });
+    }
+
+    private static bool IsLoopbackHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+            return false;
+
+        string normalized = host.Trim();
+        return string.Equals(normalized, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "localhost", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "::1", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "[::1]", StringComparison.OrdinalIgnoreCase);
     }
 }

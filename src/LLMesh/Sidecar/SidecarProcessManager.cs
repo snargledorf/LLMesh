@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text.RegularExpressions;
 using LLMesh.Config;
 using LLMesh.Models;
@@ -7,43 +9,76 @@ using Spectre.Console;
 
 namespace LLMesh.Sidecar;
 
-public sealed partial class SidecarProcessManager(LLMeshConfig config, ILogger<SidecarProcessManager> logger)
+public sealed partial class SidecarProcessManager(
+    LLMeshConfig config,
+    ILogger<SidecarProcessManager> logger,
+    string? controlToken = null,
+    string? inboundToken = null,
+    Func<bool>? isPrivilegedAccountCheck = null)
     : IAsyncDisposable, IDisposable
 {
     private Process? _process;
     private readonly object _authLock = new object();
+    private readonly Func<bool> _isPrivilegedAccount = isPrivilegedAccountCheck ?? IsPrivilegedAccount;
     private string _capturedAuthUrl = string.Empty;
 
     [GeneratedRegex(@"https://login\.tailscale\.com/\S+", RegexOptions.Compiled)]
     private static partial Regex AuthUrlRegex();
 
+    public static bool TryValidateTailscaleAuthUrl(string? candidate, [NotNullWhen(true)] out Uri? validatedUri)
+    {
+        validatedUri = null;
+        if (string.IsNullOrWhiteSpace(candidate))
+            return false;
+
+        if (!Uri.TryCreate(candidate.Trim(), UriKind.Absolute, out Uri? uri))
+            return false;
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (!string.Equals(uri.Host, "login.tailscale.com", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !uri.IsDefaultPort)
+            return false;
+
+        if (!uri.AbsolutePath.StartsWith("/a/", StringComparison.Ordinal) || uri.AbsolutePath.Length <= 3)
+            return false;
+
+        validatedUri = uri;
+        return true;
+    }
+
     public string ResolveExecutablePath()
     {
-        if (!string.IsNullOrWhiteSpace(config.SidecarPath) && File.Exists(config.SidecarPath))
-            return Path.GetFullPath(config.SidecarPath);
-
-        string exeName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "tsnet-proxy.exe" : "tsnet-proxy";
-
-        string[] candidates =
+        if (!string.IsNullOrWhiteSpace(config.SidecarPath))
         {
-            Path.Combine(AppContext.BaseDirectory, exeName),
-            Path.Combine(Directory.GetCurrentDirectory(), exeName),
-            Path.Combine(Directory.GetCurrentDirectory(), "src", "tsnet-proxy", exeName),
-            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "tsnet-proxy", exeName))
-        };
+            string fullPath = Path.GetFullPath(config.SidecarPath);
+            if (_isPrivilegedAccount() && !IsWithinProtectedDirectory(fullPath))
+                throw new UnauthorizedAccessException(
+                    $"Refusing to execute sidecarPath '{fullPath}' outside protected installation directories while running with elevated/system privileges.");
 
-        foreach (string candidate in candidates)
-        {
-            if (File.Exists(candidate))
-                return candidate;
+            if (File.Exists(fullPath))
+                return fullPath;
+
+            throw new FileNotFoundException($"Configured sidecarPath '{fullPath}' does not exist.");
         }
 
-        string? fromPath = FindOnPath(exeName);
-        if (fromPath != null)
-            return fromPath;
+        string exeName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "tsnet-proxy.exe" : "tsnet-proxy";
+        string bundledCandidate = Path.Combine(AppContext.BaseDirectory, exeName);
+        if (File.Exists(bundledCandidate))
+            return bundledCandidate;
+
+#if DEBUG
+        string devSidecarDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "tsnet-proxy"));
+        string devCandidate = Path.Combine(devSidecarDir, exeName);
+        if (File.Exists(Path.Combine(devSidecarDir, "go.mod")) && File.Exists(devCandidate))
+            return devCandidate;
+#endif
 
         throw new FileNotFoundException(
-            $"Could not locate '{exeName}'. Build it via src/tsnet-proxy/build-sidecar.ps1 or set 'sidecarPath' in config.json.");
+            $"Could not locate '{exeName}' beside the LLMesh executable ({AppContext.BaseDirectory}). Build it via src/tsnet-proxy/build-sidecar.ps1 or set 'sidecarPath' in config.json.");
     }
 
     public void Start()
@@ -56,7 +91,7 @@ public sealed partial class SidecarProcessManager(LLMeshConfig config, ILogger<S
             ? ConfigStore.GetDefaultStateDirectory()
             : config.StateDir;
 
-        Directory.CreateDirectory(stateDir);
+        CreateRestrictedDirectory(stateDir);
 
         var startInfo = new ProcessStartInfo
         {
@@ -81,6 +116,12 @@ public sealed partial class SidecarProcessManager(LLMeshConfig config, ILogger<S
             startInfo.ArgumentList.Add("--mesh-tag");
             startInfo.ArgumentList.Add(config.MeshTag);
         }
+
+        if (!string.IsNullOrEmpty(controlToken))
+            startInfo.Environment["LLMESH_CONTROL_TOKEN"] = controlToken;
+
+        if (!string.IsNullOrEmpty(inboundToken))
+            startInfo.Environment["LLMESH_INBOUND_TOKEN"] = inboundToken;
 
         var process = new Process
         {
@@ -123,17 +164,25 @@ public sealed partial class SidecarProcessManager(LLMeshConfig config, ILogger<S
 
                 if (string.Equals(status.SelfState, "NeedsLogin", StringComparison.OrdinalIgnoreCase))
                 {
-                    string authUrl = string.IsNullOrWhiteSpace(status.AuthUrl) ? GetCapturedAuthUrl() : status.AuthUrl;
-                    if (!string.IsNullOrWhiteSpace(authUrl) && !loginPromptShown)
+                    string rawAuthUrl = string.IsNullOrWhiteSpace(status.AuthUrl) ? GetCapturedAuthUrl() : status.AuthUrl;
+                    if (!string.IsNullOrWhiteSpace(rawAuthUrl) && !loginPromptShown)
                     {
-                        loginPromptShown = true;
-                        if (console != null)
-                            PrintLoginBanner(console, authUrl);
-                        else
-                            logger.LogWarning("Tailscale authentication required. Open this URL in your browser to join the mesh: {AuthUrl}", authUrl);
+                        if (TryValidateTailscaleAuthUrl(rawAuthUrl, out Uri? validatedUri))
+                        {
+                            loginPromptShown = true;
+                            string safeUrl = validatedUri.AbsoluteUri;
+                            if (console != null)
+                                PrintLoginBanner(console, safeUrl);
+                            else
+                                logger.LogWarning("Tailscale authentication required. Open this URL in your browser to join the mesh: {AuthUrl}", safeUrl);
 
-                        if (openBrowser)
-                            TryOpenBrowser(authUrl);
+                            if (openBrowser)
+                                TryOpenBrowser(validatedUri);
+                        }
+                        else
+                        {
+                            logger.LogWarning("Ignoring invalid Tailscale authentication URL returned by sidecar.");
+                        }
                     }
                 }
             }
@@ -209,9 +258,12 @@ public sealed partial class SidecarProcessManager(LLMeshConfig config, ILogger<S
         if (!match.Success)
             return;
 
-        string url = match.Value.TrimEnd('.', ',', ';', ')');
+        string candidate = match.Value.TrimEnd('.', ',', ';', ')');
+        if (!TryValidateTailscaleAuthUrl(candidate, out Uri? validatedUri))
+            return;
+
         lock (_authLock)
-            _capturedAuthUrl = url;
+            _capturedAuthUrl = validatedUri.AbsoluteUri;
     }
 
     private string GetCapturedAuthUrl()
@@ -239,11 +291,11 @@ public sealed partial class SidecarProcessManager(LLMeshConfig config, ILogger<S
         console.WriteLine();
     }
 
-    private void TryOpenBrowser(string authUrl)
+    private void TryOpenBrowser(Uri validatedUri)
     {
         try
         {
-            var psi = new ProcessStartInfo(authUrl)
+            var psi = new ProcessStartInfo(validatedUri.AbsoluteUri)
             {
                 UseShellExecute = true
             };
@@ -255,19 +307,56 @@ public sealed partial class SidecarProcessManager(LLMeshConfig config, ILogger<S
         }
     }
 
-    private static string? FindOnPath(string exeName)
+    private static bool IsWithinProtectedDirectory(string fullPath)
     {
-        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrWhiteSpace(pathEnv))
-            return null;
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
 
-        foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        string baseDir = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (fullPath.StartsWith(baseDir, comparison))
+            return true;
+
+        if (OperatingSystem.IsWindows())
         {
-            string candidate = Path.Combine(dir.Trim(), exeName);
-            if (File.Exists(candidate))
-                return candidate;
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (!string.IsNullOrWhiteSpace(programFiles))
+            {
+                string pfPrefix = Path.GetFullPath(programFiles).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (fullPath.StartsWith(pfPrefix, comparison))
+                    return true;
+            }
+        }
+        else
+        {
+            if (fullPath.StartsWith("/usr/", comparison) || fullPath.StartsWith("/opt/", comparison))
+                return true;
         }
 
-        return null;
+        return false;
+    }
+
+    private static bool IsPrivilegedAccount()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var principal = new WindowsPrincipal(identity);
+            return identity.IsSystem || principal.IsInRole(WindowsBuiltInRole.Administrator);
+        }
+
+        return Environment.IsPrivilegedProcess;
+    }
+
+    private static void CreateRestrictedDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+            return;
+        }
+
+        UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        Directory.CreateDirectory(path, mode);
     }
 }

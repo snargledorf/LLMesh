@@ -6,12 +6,8 @@ namespace LLMesh.Cli;
 
 public class ServiceBaseSettings : CommandSettings
 {
-    [CommandOption("--system")]
-    [Description("Manage a system-wide service (Windows Service / system systemd unit; requires elevated privileges).")]
-    public bool System { get; init; }
-
     [CommandOption("--name <NAME>")]
-    [Description("Service or scheduled task name (default: LLMesh).")]
+    [Description("System service name (default: LLMesh).")]
     public string ServiceName { get; init; } = "LLMesh";
 }
 

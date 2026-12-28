@@ -47,38 +47,36 @@ public static class LLMeshCommandApp
                 .WithExample("models");
 
             config.AddCommand<ServiceInstallCommand>("install")
-                .WithDescription("Install LLMesh as a background service (alias for 'service install').")
-                .WithExample("install")
-                .WithExample("install", "--system");
+                .WithDescription("Install LLMesh as a system service (requires Administrator/sudo).")
+                .WithExample("install");
 
             config.AddCommand<ServiceUninstallCommand>("uninstall")
-                .WithDescription("Uninstall the LLMesh background service (alias for 'service uninstall').")
-                .WithExample("uninstall")
-                .WithExample("uninstall", "--system");
+                .WithDescription("Uninstall the LLMesh system service (requires Administrator/sudo).")
+                .WithExample("uninstall");
 
             config.AddBranch("service", service =>
             {
-                service.SetDescription("Manage LLMesh as a user background task or system service.");
+                service.SetDescription("Manage LLMesh as a system service (Windows Service / systemd; requires Administrator/sudo).");
 
                 service.AddCommand<ServiceInstallCommand>("install")
-                    .WithDescription("Install and optionally start LLMesh as a background service.")
+                    .WithDescription("Install and optionally start LLMesh as a system service with auto-restart.")
                     .WithExample("service", "install")
-                    .WithExample("service", "install", "--system");
+                    .WithExample("service", "install", "--no-start");
 
                 service.AddCommand<ServiceUninstallCommand>("uninstall")
-                    .WithDescription("Stop and remove the installed LLMesh background service.")
+                    .WithDescription("Stop and remove the installed LLMesh system service.")
                     .WithExample("service", "uninstall");
 
                 service.AddCommand<ServiceStartCommand>("start")
-                    .WithDescription("Start the installed LLMesh background service.")
+                    .WithDescription("Start the installed LLMesh system service.")
                     .WithExample("service", "start");
 
                 service.AddCommand<ServiceStopCommand>("stop")
-                    .WithDescription("Stop the running LLMesh background service.")
+                    .WithDescription("Stop the running LLMesh system service.")
                     .WithExample("service", "stop");
 
                 service.AddCommand<ServiceStatusCommand>("status")
-                    .WithDescription("Check whether the LLMesh background service is installed and running.")
+                    .WithDescription("Check whether the LLMesh system service is installed and running.")
                     .WithExample("service", "status");
             });
         });

@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -14,15 +16,19 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"tailscale.com/client/local"
+	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 )
+
+const sidecarTokenHeader = "X-LLMesh-Sidecar-Token"
 
 type peerInfo struct {
 	Hostname       string `json:"hostname"`
@@ -39,6 +45,15 @@ type peersResponse struct {
 	SelfHostname    string     `json:"selfHostname"`
 	SelfTailscaleIP string     `json:"selfTailscaleIp"`
 	Peers           []peerInfo `json:"peers"`
+}
+
+type statusProvider interface {
+	Status(ctx context.Context) (*ipnstate.Status, error)
+}
+
+type inboundClient interface {
+	statusProvider
+	WhoIs(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
 }
 
 var authURLPattern = regexp.MustCompile(`https://login\.tailscale\.com/\S+`)
@@ -67,6 +82,142 @@ func defaultStateDir() string {
 	return filepath.Join(cfgDir, "llmesh", "tsnet")
 }
 
+func constantTimeEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func isLoopbackHostHeader(hostHeader string, expectedPort int) bool {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(hostHeader))
+	if err != nil {
+		return false
+	}
+	if port != strconv.Itoa(expectedPort) {
+		return false
+	}
+	lower := strings.ToLower(host)
+	return lower == "127.0.0.1" || lower == "localhost" || lower == "::1"
+}
+
+func isValidBearerToken(authHeader, expected string) bool {
+	if expected == "" {
+		return false
+	}
+	const prefix = "Bearer "
+	if len(authHeader) <= len(prefix) || !strings.EqualFold(authHeader[:len(prefix)], prefix) {
+		return false
+	}
+	return constantTimeEqual(strings.TrimSpace(authHeader[len(prefix):]), expected)
+}
+
+func isValidProxyAuth(proxyAuthHeader, expected string) bool {
+	if expected == "" {
+		return false
+	}
+	if isValidBearerToken(proxyAuthHeader, expected) {
+		return true
+	}
+	const prefix = "Basic "
+	if len(proxyAuthHeader) <= len(prefix) || !strings.EqualFold(proxyAuthHeader[:len(prefix)], prefix) {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(proxyAuthHeader[len(prefix):]))
+	if err != nil {
+		return false
+	}
+	expectedBasic := "llmesh:" + expected
+	return constantTimeEqual(string(decoded), expectedBasic)
+}
+
+func peerHasTag(p *ipnstate.PeerStatus, tag string) bool {
+	if p == nil || p.Tags == nil {
+		return false
+	}
+	for i := 0; i < p.Tags.Len(); i++ {
+		if p.Tags.At(i) == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func isPeerAuthorized(self *ipnstate.PeerStatus, peer *ipnstate.PeerStatus, meshTag string) bool {
+	if peer == nil || !peer.Online {
+		return false
+	}
+
+	if meshTag != "" {
+		return peerHasTag(peer, meshTag)
+	}
+
+	// Fail closed when meshTag is unset: require non-zero matching UserID and no ACL tags on either node.
+	if self == nil || self.UserID == 0 || peer.UserID == 0 || peer.UserID != self.UserID {
+		return false
+	}
+	if self.Tags != nil && self.Tags.Len() > 0 {
+		return false
+	}
+	if peer.Tags != nil && peer.Tags.Len() > 0 {
+		return false
+	}
+	return true
+}
+
+func isInboundCallerAuthorized(status *ipnstate.Status, who *apitype.WhoIsResponse, meshTag string) bool {
+	if status == nil || who == nil || who.Node == nil {
+		return false
+	}
+
+	if meshTag != "" {
+		for _, tag := range who.Node.Tags {
+			if tag == meshTag {
+				return true
+			}
+		}
+		return false
+	}
+
+	if status.Self == nil || status.Self.UserID == 0 || who.Node.User == 0 || who.Node.User != status.Self.UserID {
+		return false
+	}
+	if status.Self.Tags != nil && status.Self.Tags.Len() > 0 {
+		return false
+	}
+	if len(who.Node.Tags) > 0 {
+		return false
+	}
+	return true
+}
+
+func isOutboundTargetAllowed(targetHostPort string, expectedPort int, status *ipnstate.Status, meshTag string) bool {
+	if status == nil {
+		return false
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(targetHostPort))
+	if err != nil || port != strconv.Itoa(expectedPort) {
+		return false
+	}
+	normalizedHost := strings.ToLower(strings.TrimSuffix(host, "."))
+
+	for _, p := range status.Peer {
+		if !isPeerAuthorized(status.Self, p, meshTag) {
+			continue
+		}
+		dnsName := strings.ToLower(strings.TrimSuffix(p.DNSName, "."))
+		if dnsName != "" && normalizedHost == dnsName {
+			return true
+		}
+		for _, ip := range p.TailscaleIPs {
+			if strings.EqualFold(normalizedHost, ip.String()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func main() {
 	defaultHost, _ := os.Hostname()
 	if defaultHost == "" {
@@ -80,10 +231,14 @@ func main() {
 	meshTag := flag.String("mesh-tag", envOrDefault("LLMESH_MESH_TAG", ""), "Optional ACL tag filter for mesh peers (e.g. tag:llmesh)")
 	flag.Parse()
 
+	controlToken := strings.TrimSpace(os.Getenv("LLMESH_CONTROL_TOKEN"))
+	inboundToken := strings.TrimSpace(os.Getenv("LLMESH_INBOUND_TOKEN"))
+
 	if err := os.MkdirAll(*stateDir, 0o700); err != nil {
 		fmt.Fprintf(os.Stderr, "tsnet-proxy: failed to create state dir %s: %v\n", *stateDir, err)
 		os.Exit(1)
 	}
+	_ = os.Chmod(*stateDir, 0o700)
 
 	var authMu sync.RWMutex
 	var lastAuthURL string
@@ -134,6 +289,7 @@ func main() {
 		},
 		Director: func(req *http.Request) {
 			req.RequestURI = ""
+			req.Header.Del("Proxy-Authorization")
 			if req.URL.Scheme == "" {
 				req.URL.Scheme = "http"
 			}
@@ -143,24 +299,24 @@ func main() {
 		},
 	}
 
-	controlHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodConnect {
-			handleConnect(w, r, srv)
-			return
-		}
-		if r.URL.IsAbs() {
-			outboundProxy.ServeHTTP(w, r)
-			return
-		}
-		if r.Method == http.MethodGet && r.URL.Path == "/peers" {
-			handlePeers(w, r, lc, *meshTag, &authMu, &lastAuthURL)
-			return
-		}
-		http.NotFound(w, r)
-	})
+	controlHandler := newControlHandler(
+		lc,
+		outboundProxy,
+		*controlPort,
+		*targetPort,
+		*meshTag,
+		controlToken,
+		&authMu,
+		&lastAuthURL,
+	)
 
 	controlAddr := fmt.Sprintf("127.0.0.1:%d", *controlPort)
-	controlServer := &http.Server{Addr: controlAddr, Handler: controlHandler}
+	controlServer := &http.Server{
+		Addr:              controlAddr,
+		Handler:           controlHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 
 	ln, err := srv.Listen("tcp", fmt.Sprintf(":%d", *targetPort))
 	if err != nil {
@@ -169,7 +325,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	inboundServer := &http.Server{Handler: inboundProxy}
+	inboundServer := &http.Server{
+		Handler:           newInboundHandler(lc, inboundProxy, *meshTag, inboundToken),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -202,49 +362,104 @@ func main() {
 	_ = srv.Close()
 }
 
-func handleConnect(w http.ResponseWriter, r *http.Request, srv *tsnet.Server) {
-	destConn, err := srv.Dial(r.Context(), "tcp", r.Host)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("dial %s failed: %v", r.Host, err), http.StatusBadGateway)
-		return
-	}
+func newControlHandler(
+	lc statusProvider,
+	outboundProxy http.Handler,
+	controlPort int,
+	targetPort int,
+	meshTag string,
+	controlToken string,
+	authMu *sync.RWMutex,
+	lastAuthURL *string,
+) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			http.Error(w, "CONNECT tunneling is disabled", http.StatusMethodNotAllowed)
+			return
+		}
 
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		_ = destConn.Close()
-		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
-		return
-	}
+		if r.URL.IsAbs() {
+			if controlToken != "" && !isValidProxyAuth(r.Header.Get("Proxy-Authorization"), controlToken) {
+				w.Header().Set("Proxy-Authenticate", `Basic realm="LLMesh"`)
+				http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
+				return
+			}
+			if !strings.EqualFold(r.URL.Scheme, "http") {
+				http.Error(w, "only http proxy targets are permitted", http.StatusForbidden)
+				return
+			}
 
-	clientConn, _, err := hijacker.Hijack()
-	if err != nil {
-		_ = destConn.Close()
-		return
-	}
+			status, err := lc.Status(r.Context())
+			if err != nil {
+				http.Error(w, "failed to verify proxy target", http.StatusBadGateway)
+				return
+			}
+			if !isOutboundTargetAllowed(r.URL.Host, targetPort, status, meshTag) {
+				http.Error(w, "proxy target is not an authorized mesh peer", http.StatusForbidden)
+				return
+			}
 
-	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
-		_ = clientConn.Close()
-		_ = destConn.Close()
-		return
-	}
+			r.Header.Del("Proxy-Authorization")
+			outboundProxy.ServeHTTP(w, r)
+			return
+		}
 
-	go func() {
-		defer destConn.Close()
-		defer clientConn.Close()
-		_, _ = io.Copy(destConn, clientConn)
-	}()
+		if !isLoopbackHostHeader(r.Host, controlPort) {
+			http.Error(w, "invalid Host header", http.StatusForbidden)
+			return
+		}
 
-	go func() {
-		defer destConn.Close()
-		defer clientConn.Close()
-		_, _ = io.Copy(clientConn, destConn)
-	}()
+		if r.Method == http.MethodGet && r.URL.Path == "/peers" {
+			if controlToken != "" && !isValidBearerToken(r.Header.Get("Authorization"), controlToken) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="LLMesh"`)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			handlePeers(w, r, lc, meshTag, authMu, lastAuthURL)
+			return
+		}
+
+		http.NotFound(w, r)
+	})
+}
+
+func newInboundHandler(
+	lc inboundClient,
+	inboundProxy http.Handler,
+	meshTag string,
+	inboundToken string,
+) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		who, err := lc.WhoIs(r.Context(), r.RemoteAddr)
+		if err != nil {
+			http.Error(w, "caller identity verification failed", http.StatusForbidden)
+			return
+		}
+
+		status, err := lc.Status(r.Context())
+		if err != nil {
+			http.Error(w, "node status unavailable", http.StatusServiceUnavailable)
+			return
+		}
+
+		if !isInboundCallerAuthorized(status, who, meshTag) {
+			http.Error(w, "peer is not authorized for this LLMesh node", http.StatusForbidden)
+			return
+		}
+
+		r.Header.Del(sidecarTokenHeader)
+		if inboundToken != "" {
+			r.Header.Set(sidecarTokenHeader, inboundToken)
+		}
+
+		inboundProxy.ServeHTTP(w, r)
+	})
 }
 
 func handlePeers(
 	w http.ResponseWriter,
 	r *http.Request,
-	lc *local.Client,
+	lc statusProvider,
 	meshTag string,
 	authMu *sync.RWMutex,
 	lastAuthURL *string,
@@ -287,24 +502,7 @@ func handlePeers(
 	}
 
 	for _, p := range status.Peer {
-		if p == nil || !p.Online {
-			continue
-		}
-
-		if meshTag != "" {
-			matched := false
-			if p.Tags != nil {
-				for i := 0; i < p.Tags.Len(); i++ {
-					if p.Tags.At(i) == meshTag {
-						matched = true
-						break
-					}
-				}
-			}
-			if !matched {
-				continue
-			}
-		} else if status.Self != nil && status.Self.UserID != 0 && p.UserID != 0 && p.UserID != status.Self.UserID {
+		if !isPeerAuthorized(status.Self, p, meshTag) {
 			continue
 		}
 
@@ -335,6 +533,13 @@ func handlePeers(
 			RelayRegion:    relayRegion,
 		})
 	}
+
+	sort.Slice(resp.Peers, func(i, j int) bool {
+		if resp.Peers[i].DNSName != resp.Peers[j].DNSName {
+			return strings.ToLower(resp.Peers[i].DNSName) < strings.ToLower(resp.Peers[j].DNSName)
+		}
+		return resp.Peers[i].TailscaleIP < resp.Peers[j].TailscaleIP
+	})
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)

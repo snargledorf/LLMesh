@@ -1,15 +1,8 @@
 namespace LLMesh.Services;
 
-public enum ServiceScope
-{
-    User,
-    System
-}
-
 public sealed class ServiceOptions
 {
     public string ServiceName { get; set; } = "LLMesh";
-    public ServiceScope Scope { get; set; } = ServiceScope.User;
     public string ExecutablePath { get; set; } = string.Empty;
     public string? HostArgumentsPrefix { get; set; }
     public string ConfigPath { get; set; } = string.Empty;
@@ -38,7 +31,6 @@ public sealed class ServiceRuntimeStatus
     public bool IsInstalled { get; set; }
     public bool IsRunning { get; set; }
     public string ServiceName { get; set; } = string.Empty;
-    public ServiceScope Scope { get; set; }
     public string StateDescription { get; set; } = string.Empty;
     public string BackendName { get; set; } = string.Empty;
     public string? Details { get; set; }

@@ -56,18 +56,23 @@ public sealed class UpCommand(IAnsiConsole console) : AsyncCommand<UpCommandSett
             });
         }
 
-        builder.Services.AddHostedService(provider => new LLMeshWorkerService(
-            config,
-            openBrowser: !settings.NoBrowser && !settings.RunAsService,
-            console: settings.RunAsService ? null : console,
-            loggerFactory: provider.GetRequiredService<ILoggerFactory>(),
-            logger: provider.GetRequiredService<ILogger<LLMeshWorkerService>>()));
+        LLMeshWorkerService? worker = null;
+        builder.Services.AddHostedService(provider =>
+        {
+            worker = new LLMeshWorkerService(
+                config,
+                openBrowser: !settings.NoBrowser && !settings.RunAsService,
+                console: settings.RunAsService ? null : console,
+                loggerFactory: provider.GetRequiredService<ILoggerFactory>(),
+                logger: provider.GetRequiredService<ILogger<LLMeshWorkerService>>());
+            return worker;
+        });
 
         try
         {
             using IHost host = builder.Build();
             await host.RunAsync(cancellationToken);
-            return 0;
+            return worker?.HasFaulted == true ? 1 : 0;
         }
         catch (OperationCanceledException)
         {

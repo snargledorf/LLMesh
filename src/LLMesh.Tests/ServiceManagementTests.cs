@@ -1,4 +1,3 @@
-using System.Xml.Linq;
 using LLMesh.Cli;
 using LLMesh.Services;
 using Spectre.Console;
@@ -15,9 +14,9 @@ public sealed class ServiceManagementTests
         {
             ExecutablePath = @"C:\Program Files\dotnet\dotnet.exe",
             HostArgumentsPrefix = @"C:\Apps\LLMesh\LLMesh.dll",
-            ConfigPath = @"C:\Users\Test\AppData\Roaming\llmesh\config.json",
-            StateDir = @"C:\Users\Test\AppData\Roaming\llmesh\tsnet",
-            LogFilePath = @"C:\Users\Test\AppData\Roaming\llmesh\llmesh.log",
+            ConfigPath = @"C:\ProgramData\LLMesh\config.json",
+            StateDir = @"C:\ProgramData\LLMesh\tsnet",
+            LogFilePath = @"C:\ProgramData\LLMesh\llmesh.log",
             Hostname = "gpu-rig",
             GatewayPort = 12435,
             MeshTag = "tag:llmesh"
@@ -26,140 +25,103 @@ public sealed class ServiceManagementTests
         string args = ServiceCommandLineBuilder.BuildUpArguments(options);
 
         Assert.StartsWith("\"C:\\Apps\\LLMesh\\LLMesh.dll\" up --no-browser --service", args);
-        Assert.Contains("--config \"C:\\Users\\Test\\AppData\\Roaming\\llmesh\\config.json\"", args);
-        Assert.Contains("--state-dir \"C:\\Users\\Test\\AppData\\Roaming\\llmesh\\tsnet\"", args);
-        Assert.Contains("--log-file \"C:\\Users\\Test\\AppData\\Roaming\\llmesh\\llmesh.log\"", args);
+        Assert.Contains("--config \"C:\\ProgramData\\LLMesh\\config.json\"", args);
+        Assert.Contains("--state-dir \"C:\\ProgramData\\LLMesh\\tsnet\"", args);
+        Assert.Contains("--log-file \"C:\\ProgramData\\LLMesh\\llmesh.log\"", args);
         Assert.Contains("--hostname \"gpu-rig\"", args);
         Assert.Contains("--gateway-port 12435", args);
         Assert.Contains("--mesh-tag \"tag:llmesh\"", args);
     }
 
     [Fact]
-    public void BuildWindowsScheduledTaskXml_GeneratesValidLeastPrivilegeHiddenTask()
+    public void BuildSystemdUnitFile_ConfiguresMultiUserAndAutoRestart()
     {
         var options = new ServiceOptions
         {
             ServiceName = "LLMesh",
-            Scope = ServiceScope.User,
-            ExecutablePath = @"C:\Tools\LLMesh\LLMesh.exe",
-            ConfigPath = @"C:\Users\Test\AppData\Roaming\llmesh\config.json",
-            StateDir = @"C:\Users\Test\AppData\Roaming\llmesh\tsnet",
-            LogFilePath = @"C:\Users\Test\AppData\Roaming\llmesh\llmesh.log"
+            ExecutablePath = "/opt/llmesh/LLMesh"
         };
 
-        string xml = ServiceCommandLineBuilder.BuildWindowsScheduledTaskXml(options);
-        XDocument doc = XDocument.Parse(xml);
-        XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+        string unit = ServiceCommandLineBuilder.BuildSystemdUnitFile(options);
 
-        Assert.Equal("true", doc.Descendants(ns + "Hidden").Single().Value);
-        Assert.Equal("PT0S", doc.Descendants(ns + "ExecutionTimeLimit").Single().Value);
-        Assert.Equal("LeastPrivilege", doc.Descendants(ns + "RunLevel").Single().Value);
-        Assert.Equal("false", doc.Descendants(ns + "DisallowStartIfOnBatteries").Single().Value);
-        Assert.Equal("false", doc.Descendants(ns + "StopIfGoingOnBatteries").Single().Value);
-        Assert.Equal(@"C:\Tools\LLMesh\LLMesh.exe", doc.Descendants(ns + "Command").Single().Value);
-        Assert.Contains("up --no-browser --service", doc.Descendants(ns + "Arguments").Single().Value);
+        Assert.Contains("WantedBy=multi-user.target", unit);
+        Assert.Contains("Restart=on-failure", unit);
+        Assert.Contains("RestartSec=10", unit);
     }
 
     [Fact]
-    public void BuildSystemdUnitFile_UsesCorrectTargetForScope()
+    public async Task WindowsServiceManager_RequiresElevationAndConfiguresAutoRestart()
     {
-        var userOptions = new ServiceOptions
+        string tempDir = Path.Combine(Path.GetTempPath(), $"llmesh-scm-{Guid.NewGuid():N}");
+        try
         {
-            ServiceName = "LLMesh",
-            Scope = ServiceScope.User,
-            ExecutablePath = "/opt/llmesh/LLMesh"
-        };
-        var systemOptions = new ServiceOptions
+            var unprivilegedRunner = new FakeProcessRunner((_, _) => new ProcessResult(0, string.Empty, string.Empty));
+            var unprivilegedManager = new WindowsServiceManager(unprivilegedRunner, () => false);
+
+            var options = new ServiceOptions
+            {
+                ServiceName = "LLMesh",
+                ExecutablePath = @"C:\Program Files\LLMesh\LLMesh.exe",
+                ConfigPath = Path.Combine(tempDir, "config.json"),
+                StateDir = Path.Combine(tempDir, "tsnet"),
+                LogFilePath = Path.Combine(tempDir, "llmesh.log")
+            };
+
+            ServiceOperationResult denied = await unprivilegedManager.InstallAsync(options, startImmediately: true, CancellationToken.None);
+            Assert.False(denied.Succeeded);
+            Assert.Empty(unprivilegedRunner.Calls);
+
+            var elevatedRunner = new FakeProcessRunner((file, args) =>
+            {
+                if (file == "sc.exe" && args[0] == "query")
+                    return new ProcessResult(1060, string.Empty, "service does not exist");
+
+                return new ProcessResult(0, "SUCCESS", string.Empty);
+            });
+            var elevatedManager = new WindowsServiceManager(elevatedRunner, () => true);
+
+            ServiceRuntimeStatus notInstalled = await elevatedManager.GetStatusAsync("LLMesh", CancellationToken.None);
+            Assert.False(notInstalled.IsInstalled);
+
+            ServiceOperationResult installed = await elevatedManager.InstallAsync(options, startImmediately: true, CancellationToken.None);
+            Assert.True(installed.Succeeded);
+            Assert.Contains(elevatedRunner.Calls, c => c.FileName == "icacls.exe");
+            Assert.Contains(elevatedRunner.Calls, c => c.FileName == "sc.exe" && c.Arguments[0] == "create");
+            Assert.Contains(elevatedRunner.Calls, c => c.FileName == "sc.exe" && c.Arguments[0] == "failure");
+            Assert.Contains(elevatedRunner.Calls, c => c.FileName == "sc.exe" && c.Arguments[0] == "start");
+
+            ServiceOperationResult uninstalled = await elevatedManager.UninstallAsync("LLMesh", CancellationToken.None);
+            Assert.True(uninstalled.Succeeded);
+            Assert.Contains(elevatedRunner.Calls, c => c.FileName == "sc.exe" && c.Arguments[0] == "delete");
+        }
+        finally
         {
-            ServiceName = "LLMesh",
-            Scope = ServiceScope.System,
-            ExecutablePath = "/opt/llmesh/LLMesh"
-        };
-
-        string userUnit = ServiceCommandLineBuilder.BuildSystemdUnitFile(userOptions);
-        string systemUnit = ServiceCommandLineBuilder.BuildSystemdUnitFile(systemOptions);
-
-        Assert.Contains("WantedBy=default.target", userUnit);
-        Assert.Contains("WantedBy=multi-user.target", systemUnit);
-        Assert.Contains("Restart=on-failure", userUnit);
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
     }
 
     [Fact]
-    public async Task WindowsServiceManager_UserScope_UsesScheduledTasks()
+    public async Task WindowsServiceManager_TreatsAlreadyRunningAndAlreadyStoppedAsSuccess()
     {
         var runner = new FakeProcessRunner((file, args) =>
         {
-            if (file == "schtasks.exe" && args.Contains("/Query"))
-                return new ProcessResult(0, "TaskName: \\LLMesh\r\nStatus: Running\r\n", string.Empty);
+            if (file == "sc.exe" && args[0] == "start")
+                return new ProcessResult(1056, "An instance of the service is already running.", string.Empty);
+            if (file == "sc.exe" && args[0] == "stop")
+                return new ProcessResult(1062, "The service has not been started.", string.Empty);
 
-            return new ProcessResult(0, "SUCCESS", string.Empty);
+            return new ProcessResult(0, "STATE              : 4  RUNNING", string.Empty);
         });
+        var manager = new WindowsServiceManager(runner, () => true);
 
-        var manager = new WindowsServiceManager(runner, () => false);
-        var options = new ServiceOptions
-        {
-            ServiceName = "LLMesh",
-            Scope = ServiceScope.User,
-            ExecutablePath = @"C:\Apps\LLMesh.exe",
-            ConfigPath = @"C:\cfg\config.json",
-            StateDir = @"C:\cfg\tsnet",
-            LogFilePath = @"C:\cfg\llmesh.log"
-        };
+        Assert.True((await manager.StartAsync("LLMesh", CancellationToken.None)).Succeeded);
+        Assert.True((await manager.StopAsync("LLMesh", CancellationToken.None)).Succeeded);
 
-        ServiceOperationResult install = await manager.InstallAsync(options, startImmediately: true, CancellationToken.None);
-        Assert.True(install.Succeeded);
-        Assert.Contains(runner.Calls, c => c.FileName == "schtasks.exe" && c.Arguments.Contains("/Create"));
-        Assert.Contains(runner.Calls, c => c.FileName == "schtasks.exe" && c.Arguments.Contains("/Run"));
-
-        ServiceRuntimeStatus status = await manager.GetStatusAsync("LLMesh", ServiceScope.User, CancellationToken.None);
+        ServiceRuntimeStatus status = await manager.GetStatusAsync("LLMesh", CancellationToken.None);
         Assert.True(status.IsInstalled);
         Assert.True(status.IsRunning);
         Assert.Equal("Running", status.StateDescription);
-
-        ServiceOperationResult uninstall = await manager.UninstallAsync("LLMesh", ServiceScope.User, CancellationToken.None);
-        Assert.True(uninstall.Succeeded);
-        Assert.Contains(runner.Calls, c => c.FileName == "schtasks.exe" && c.Arguments.Contains("/End"));
-        Assert.Contains(runner.Calls, c => c.FileName == "schtasks.exe" && c.Arguments.Contains("/Delete"));
-    }
-
-    [Fact]
-    public async Task WindowsServiceManager_SystemScope_RequiresElevationAndUsesSc()
-    {
-        var unprivilegedRunner = new FakeProcessRunner((_, _) => new ProcessResult(0, string.Empty, string.Empty));
-        var unprivilegedManager = new WindowsServiceManager(unprivilegedRunner, () => false);
-
-        var options = new ServiceOptions
-        {
-            ServiceName = "LLMesh",
-            Scope = ServiceScope.System,
-            ExecutablePath = @"C:\Apps\LLMesh.exe"
-        };
-
-        ServiceOperationResult denied = await unprivilegedManager.InstallAsync(options, startImmediately: true, CancellationToken.None);
-        Assert.False(denied.Succeeded);
-        Assert.Empty(unprivilegedRunner.Calls);
-
-        var elevatedRunner = new FakeProcessRunner((file, args) =>
-        {
-            if (file == "sc.exe" && args[0] == "query")
-                return new ProcessResult(1060, string.Empty, "service does not exist");
-
-            return new ProcessResult(0, "SUCCESS", string.Empty);
-        });
-        var elevatedManager = new WindowsServiceManager(elevatedRunner, () => true);
-
-        ServiceRuntimeStatus notInstalled = await elevatedManager.GetStatusAsync("LLMesh", ServiceScope.System, CancellationToken.None);
-        Assert.False(notInstalled.IsInstalled);
-
-        ServiceOperationResult installed = await elevatedManager.InstallAsync(options, startImmediately: true, CancellationToken.None);
-        Assert.True(installed.Succeeded);
-        Assert.Contains(elevatedRunner.Calls, c => c.FileName == "sc.exe" && c.Arguments[0] == "create");
-        Assert.Contains(elevatedRunner.Calls, c => c.FileName == "sc.exe" && c.Arguments[0] == "failure");
-        Assert.Contains(elevatedRunner.Calls, c => c.FileName == "sc.exe" && c.Arguments[0] == "start");
-
-        ServiceOperationResult uninstalled = await elevatedManager.UninstallAsync("LLMesh", ServiceScope.System, CancellationToken.None);
-        Assert.True(uninstalled.Succeeded);
-        Assert.Contains(elevatedRunner.Calls, c => c.FileName == "sc.exe" && c.Arguments[0] == "delete");
     }
 
     [Fact]
@@ -227,27 +189,26 @@ public sealed class ServiceManagementTests
             return Task.FromResult(new ServiceOperationResult(true, "Installed"));
         }
 
-        public Task<ServiceOperationResult> UninstallAsync(string serviceName, ServiceScope scope, CancellationToken cancellationToken)
+        public Task<ServiceOperationResult> UninstallAsync(string serviceName, CancellationToken cancellationToken)
         {
             return Task.FromResult(new ServiceOperationResult(true, "Uninstalled"));
         }
 
-        public Task<ServiceOperationResult> StartAsync(string serviceName, ServiceScope scope, CancellationToken cancellationToken)
+        public Task<ServiceOperationResult> StartAsync(string serviceName, CancellationToken cancellationToken)
         {
             return Task.FromResult(new ServiceOperationResult(true, "Started"));
         }
 
-        public Task<ServiceOperationResult> StopAsync(string serviceName, ServiceScope scope, CancellationToken cancellationToken)
+        public Task<ServiceOperationResult> StopAsync(string serviceName, CancellationToken cancellationToken)
         {
             return Task.FromResult(new ServiceOperationResult(true, "Stopped"));
         }
 
-        public Task<ServiceRuntimeStatus> GetStatusAsync(string serviceName, ServiceScope scope, CancellationToken cancellationToken)
+        public Task<ServiceRuntimeStatus> GetStatusAsync(string serviceName, CancellationToken cancellationToken)
         {
             return Task.FromResult(new ServiceRuntimeStatus
             {
                 ServiceName = serviceName,
-                Scope = scope,
                 IsInstalled = true,
                 IsRunning = true,
                 BackendName = "Fake",

@@ -1,5 +1,4 @@
 using System.Security.Principal;
-using System.Text;
 
 namespace LLMesh.Services;
 
@@ -7,7 +6,9 @@ public sealed class WindowsServiceManager(
     IProcessRunner processRunner,
     Func<bool>? isElevatedCheck = null) : IServiceManager
 {
+    private const int ServiceAlreadyRunningExitCode = 1056;
     private const int ServiceDoesNotExistExitCode = 1060;
+    private const int ServiceNotActiveExitCode = 1062;
     private readonly Func<bool> _isElevated = isElevatedCheck ?? IsProcessElevated;
 
     public async Task<ServiceOperationResult> InstallAsync(
@@ -15,178 +16,11 @@ public sealed class WindowsServiceManager(
         bool startImmediately,
         CancellationToken cancellationToken)
     {
-        if (options.Scope == ServiceScope.System)
-            return await InstallScmServiceAsync(options, startImmediately, cancellationToken);
-
-        return await InstallScheduledTaskAsync(options, startImmediately, cancellationToken);
-    }
-
-    public async Task<ServiceOperationResult> UninstallAsync(
-        string serviceName,
-        ServiceScope scope,
-        CancellationToken cancellationToken)
-    {
-        if (scope == ServiceScope.System)
-            return await UninstallScmServiceAsync(serviceName, cancellationToken);
-
-        return await UninstallScheduledTaskAsync(serviceName, cancellationToken);
-    }
-
-    public async Task<ServiceOperationResult> StartAsync(
-        string serviceName,
-        ServiceScope scope,
-        CancellationToken cancellationToken)
-    {
-        if (scope == ServiceScope.System)
-        {
-            if (!_isElevated())
-                return new ServiceOperationResult(false, "Administrator privileges are required to start a system Windows Service.");
-
-            ProcessResult result = await processRunner.RunAsync("sc.exe", new[] { "start", serviceName }, cancellationToken);
-            if (result.ExitCode != 0)
-                return new ServiceOperationResult(false, FormatError($"Failed to start Windows Service '{serviceName}'", result));
-
-            return new ServiceOperationResult(true, $"Started Windows Service '{serviceName}'.");
-        }
-
-        ProcessResult taskResult = await processRunner.RunAsync("schtasks.exe", new[] { "/Run", "/TN", serviceName }, cancellationToken);
-        if (taskResult.ExitCode != 0)
-            return new ServiceOperationResult(false, FormatError($"Failed to start scheduled task '{serviceName}'", taskResult));
-
-        return new ServiceOperationResult(true, $"Started scheduled task '{serviceName}'.");
-    }
-
-    public async Task<ServiceOperationResult> StopAsync(
-        string serviceName,
-        ServiceScope scope,
-        CancellationToken cancellationToken)
-    {
-        if (scope == ServiceScope.System)
-        {
-            if (!_isElevated())
-                return new ServiceOperationResult(false, "Administrator privileges are required to stop a system Windows Service.");
-
-            ProcessResult result = await processRunner.RunAsync("sc.exe", new[] { "stop", serviceName }, cancellationToken);
-            if (result.ExitCode != 0)
-                return new ServiceOperationResult(false, FormatError($"Failed to stop Windows Service '{serviceName}'", result));
-
-            return new ServiceOperationResult(true, $"Stopped Windows Service '{serviceName}'.");
-        }
-
-        ProcessResult taskResult = await processRunner.RunAsync("schtasks.exe", new[] { "/End", "/TN", serviceName }, cancellationToken);
-        if (taskResult.ExitCode != 0)
-            return new ServiceOperationResult(false, FormatError($"Failed to stop scheduled task '{serviceName}'", taskResult));
-
-        return new ServiceOperationResult(true, $"Stopped scheduled task '{serviceName}'.");
-    }
-
-    public async Task<ServiceRuntimeStatus> GetStatusAsync(
-        string serviceName,
-        ServiceScope scope,
-        CancellationToken cancellationToken)
-    {
-        if (scope == ServiceScope.System)
-            return await GetScmStatusAsync(serviceName, cancellationToken);
-
-        return await GetScheduledTaskStatusAsync(serviceName, cancellationToken);
-    }
-
-    private async Task<ServiceOperationResult> InstallScheduledTaskAsync(
-        ServiceOptions options,
-        bool startImmediately,
-        CancellationToken cancellationToken)
-    {
-        string xml = ServiceCommandLineBuilder.BuildWindowsScheduledTaskXml(options);
-        string tempXmlPath = Path.Combine(Path.GetTempPath(), $"llmesh-task-{Guid.NewGuid():N}.xml");
-
-        try
-        {
-            await File.WriteAllTextAsync(tempXmlPath, xml, Encoding.Unicode, cancellationToken);
-
-            ProcessResult createResult = await processRunner.RunAsync(
-                "schtasks.exe",
-                new[] { "/Create", "/TN", options.ServiceName, "/XML", tempXmlPath, "/F" },
-                cancellationToken);
-
-            if (createResult.ExitCode != 0)
-                return new ServiceOperationResult(false, FormatError($"Failed to create scheduled task '{options.ServiceName}'", createResult));
-        }
-        finally
-        {
-            if (File.Exists(tempXmlPath))
-                File.Delete(tempXmlPath);
-        }
-
-        if (startImmediately)
-        {
-            ServiceOperationResult startResult = await StartAsync(options.ServiceName, ServiceScope.User, cancellationToken);
-            if (!startResult.Succeeded)
-                return new ServiceOperationResult(false, $"Scheduled task '{options.ServiceName}' was installed, but failed to start: {startResult.Message}");
-        }
-
-        return new ServiceOperationResult(true, $"Installed user background task '{options.ServiceName}' (runs at logon, no admin required).");
-    }
-
-    private async Task<ServiceOperationResult> UninstallScheduledTaskAsync(
-        string serviceName,
-        CancellationToken cancellationToken)
-    {
-        await processRunner.RunAsync("schtasks.exe", new[] { "/End", "/TN", serviceName }, cancellationToken);
-
-        ProcessResult deleteResult = await processRunner.RunAsync(
-            "schtasks.exe",
-            new[] { "/Delete", "/TN", serviceName, "/F" },
-            cancellationToken);
-
-        if (deleteResult.ExitCode != 0)
-            return new ServiceOperationResult(false, FormatError($"Failed to remove scheduled task '{serviceName}'", deleteResult));
-
-        return new ServiceOperationResult(true, $"Uninstalled user background task '{serviceName}'.");
-    }
-
-    private async Task<ServiceRuntimeStatus> GetScheduledTaskStatusAsync(
-        string serviceName,
-        CancellationToken cancellationToken)
-    {
-        ProcessResult result = await processRunner.RunAsync(
-            "schtasks.exe",
-            new[] { "/Query", "/TN", serviceName, "/FO", "LIST", "/V" },
-            cancellationToken);
-
-        if (result.ExitCode != 0)
-        {
-            return new ServiceRuntimeStatus
-            {
-                IsInstalled = false,
-                IsRunning = false,
-                ServiceName = serviceName,
-                Scope = ServiceScope.User,
-                BackendName = "Windows Task Scheduler",
-                StateDescription = "Not installed"
-            };
-        }
-
-        string statusValue = ParseField(result.StandardOutput, "Status:");
-        bool isRunning = string.Equals(statusValue, "Running", StringComparison.OrdinalIgnoreCase);
-
-        return new ServiceRuntimeStatus
-        {
-            IsInstalled = true,
-            IsRunning = isRunning,
-            ServiceName = serviceName,
-            Scope = ServiceScope.User,
-            BackendName = "Windows Task Scheduler",
-            StateDescription = string.IsNullOrWhiteSpace(statusValue) ? "Installed" : statusValue
-        };
-    }
-
-    private async Task<ServiceOperationResult> InstallScmServiceAsync(
-        ServiceOptions options,
-        bool startImmediately,
-        CancellationToken cancellationToken)
-    {
         if (!_isElevated())
-            return new ServiceOperationResult(false, "Administrator privileges are required to install a system Windows Service. Re-run in an elevated terminal, or omit --system for a user background task.");
+            return new ServiceOperationResult(false, "Administrator privileges are required to install the LLMesh Windows Service. Re-run in an elevated terminal.");
+
+        await RestrictDirectoryToSystemAndAdminsAsync(Path.GetDirectoryName(options.ConfigPath), cancellationToken);
+        await RestrictDirectoryToSystemAndAdminsAsync(options.StateDir, cancellationToken);
 
         string binPath = ServiceCommandLineBuilder.BuildWindowsScmBinPath(options);
         ProcessResult queryResult = await processRunner.RunAsync("sc.exe", new[] { "query", options.ServiceName }, cancellationToken);
@@ -225,20 +59,20 @@ public sealed class WindowsServiceManager(
 
         if (startImmediately)
         {
-            ServiceOperationResult startResult = await StartAsync(options.ServiceName, ServiceScope.System, cancellationToken);
+            ServiceOperationResult startResult = await StartAsync(options.ServiceName, cancellationToken);
             if (!startResult.Succeeded)
                 return new ServiceOperationResult(false, $"Windows Service '{options.ServiceName}' was installed, but failed to start: {startResult.Message}");
         }
 
-        return new ServiceOperationResult(true, $"Installed system Windows Service '{options.ServiceName}'.");
+        return new ServiceOperationResult(true, $"Installed Windows Service '{options.ServiceName}' (starts at boot with automatic restart on failure).");
     }
 
-    private async Task<ServiceOperationResult> UninstallScmServiceAsync(
+    public async Task<ServiceOperationResult> UninstallAsync(
         string serviceName,
         CancellationToken cancellationToken)
     {
         if (!_isElevated())
-            return new ServiceOperationResult(false, "Administrator privileges are required to uninstall a system Windows Service.");
+            return new ServiceOperationResult(false, "Administrator privileges are required to uninstall the LLMesh Windows Service. Re-run in an elevated terminal.");
 
         await processRunner.RunAsync("sc.exe", new[] { "stop", serviceName }, cancellationToken);
 
@@ -246,10 +80,44 @@ public sealed class WindowsServiceManager(
         if (deleteResult.ExitCode != 0)
             return new ServiceOperationResult(false, FormatError($"Failed to delete Windows Service '{serviceName}'", deleteResult));
 
-        return new ServiceOperationResult(true, $"Uninstalled system Windows Service '{serviceName}'.");
+        return new ServiceOperationResult(true, $"Uninstalled Windows Service '{serviceName}'.");
     }
 
-    private async Task<ServiceRuntimeStatus> GetScmStatusAsync(
+    public async Task<ServiceOperationResult> StartAsync(
+        string serviceName,
+        CancellationToken cancellationToken)
+    {
+        if (!_isElevated())
+            return new ServiceOperationResult(false, "Administrator privileges are required to start the LLMesh Windows Service. Re-run in an elevated terminal.");
+
+        ProcessResult result = await processRunner.RunAsync("sc.exe", new[] { "start", serviceName }, cancellationToken);
+        if (result.ExitCode == ServiceAlreadyRunningExitCode)
+            return new ServiceOperationResult(true, $"Windows Service '{serviceName}' is already running.");
+
+        if (result.ExitCode != 0)
+            return new ServiceOperationResult(false, FormatError($"Failed to start Windows Service '{serviceName}'", result));
+
+        return new ServiceOperationResult(true, $"Started Windows Service '{serviceName}'.");
+    }
+
+    public async Task<ServiceOperationResult> StopAsync(
+        string serviceName,
+        CancellationToken cancellationToken)
+    {
+        if (!_isElevated())
+            return new ServiceOperationResult(false, "Administrator privileges are required to stop the LLMesh Windows Service. Re-run in an elevated terminal.");
+
+        ProcessResult result = await processRunner.RunAsync("sc.exe", new[] { "stop", serviceName }, cancellationToken);
+        if (result.ExitCode == ServiceNotActiveExitCode)
+            return new ServiceOperationResult(true, $"Windows Service '{serviceName}' is already stopped.");
+
+        if (result.ExitCode != 0)
+            return new ServiceOperationResult(false, FormatError($"Failed to stop Windows Service '{serviceName}'", result));
+
+        return new ServiceOperationResult(true, $"Stopped Windows Service '{serviceName}'.");
+    }
+
+    public async Task<ServiceRuntimeStatus> GetStatusAsync(
         string serviceName,
         CancellationToken cancellationToken)
     {
@@ -261,7 +129,6 @@ public sealed class WindowsServiceManager(
                 IsInstalled = false,
                 IsRunning = false,
                 ServiceName = serviceName,
-                Scope = ServiceScope.System,
                 BackendName = "Windows Service (SCM)",
                 StateDescription = "Not installed"
             };
@@ -280,10 +147,28 @@ public sealed class WindowsServiceManager(
             IsInstalled = true,
             IsRunning = isRunning,
             ServiceName = serviceName,
-            Scope = ServiceScope.System,
             BackendName = "Windows Service (SCM)",
             StateDescription = stateDescription
         };
+    }
+
+    private async Task RestrictDirectoryToSystemAndAdminsAsync(string? directoryPath, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath))
+            return;
+
+        Directory.CreateDirectory(directoryPath);
+        await processRunner.RunAsync(
+            "icacls.exe",
+            new[]
+            {
+                directoryPath,
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F"
+            },
+            cancellationToken);
     }
 
     private static string ParseField(string output, string prefix)

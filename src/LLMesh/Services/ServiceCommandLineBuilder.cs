@@ -1,4 +1,3 @@
-using System.Security;
 using System.Text;
 
 namespace LLMesh.Services;
@@ -24,54 +23,70 @@ public static class ServiceCommandLineBuilder
         return (processPath, null);
     }
 
-    public static string BuildUpArguments(ServiceOptions options)
+    public static IReadOnlyList<string> BuildUpArgumentList(ServiceOptions options)
     {
-        var parts = new List<string>();
+        var args = new List<string>();
 
         if (!string.IsNullOrWhiteSpace(options.HostArgumentsPrefix))
-            parts.Add(QuoteArgument(options.HostArgumentsPrefix));
+            args.Add(options.HostArgumentsPrefix);
 
-        parts.Add("up");
-        parts.Add("--no-browser");
-        parts.Add("--service");
+        args.Add("up");
+        args.Add("--no-browser");
+        args.Add("--service");
 
         if (!string.IsNullOrWhiteSpace(options.ConfigPath))
         {
-            parts.Add("--config");
-            parts.Add(QuoteArgument(options.ConfigPath));
+            args.Add("--config");
+            args.Add(options.ConfigPath);
         }
 
         if (!string.IsNullOrWhiteSpace(options.StateDir))
         {
-            parts.Add("--state-dir");
-            parts.Add(QuoteArgument(options.StateDir));
+            args.Add("--state-dir");
+            args.Add(options.StateDir);
         }
 
         if (!string.IsNullOrWhiteSpace(options.LogFilePath))
         {
-            parts.Add("--log-file");
-            parts.Add(QuoteArgument(options.LogFilePath));
+            args.Add("--log-file");
+            args.Add(options.LogFilePath);
         }
 
         if (!string.IsNullOrWhiteSpace(options.Hostname))
         {
-            parts.Add("--hostname");
-            parts.Add(QuoteArgument(options.Hostname));
+            args.Add("--hostname");
+            args.Add(options.Hostname);
         }
 
         if (options.GatewayPort.HasValue)
         {
-            parts.Add("--gateway-port");
-            parts.Add(options.GatewayPort.Value.ToString());
+            args.Add("--gateway-port");
+            args.Add(options.GatewayPort.Value.ToString());
         }
 
         if (!string.IsNullOrWhiteSpace(options.MeshTag))
         {
-            parts.Add("--mesh-tag");
-            parts.Add(QuoteArgument(options.MeshTag));
+            args.Add("--mesh-tag");
+            args.Add(options.MeshTag);
         }
 
-        return string.Join(' ', parts);
+        return args;
+    }
+
+    public static string BuildUpArguments(ServiceOptions options)
+    {
+        IReadOnlyList<string> rawArgs = BuildUpArgumentList(options);
+        var formatted = new List<string>(rawArgs.Count);
+
+        foreach (string arg in rawArgs)
+        {
+            if (arg == "up" || arg == "--no-browser" || arg == "--service" || arg.StartsWith("--", StringComparison.Ordinal) || arg.All(char.IsAsciiDigit))
+                formatted.Add(arg);
+            else
+                formatted.Add(QuoteArgument(arg));
+        }
+
+        return string.Join(' ', formatted);
     }
 
     public static string BuildWindowsScmBinPath(ServiceOptions options)
@@ -80,60 +95,10 @@ public static class ServiceCommandLineBuilder
         return $"{QuoteArgument(options.ExecutablePath)} {arguments}";
     }
 
-    public static string BuildWindowsScheduledTaskXml(ServiceOptions options)
-    {
-        string command = EscapeXml(options.ExecutablePath);
-        string arguments = EscapeXml(BuildUpArguments(options));
-        string workingDir = EscapeXml(Path.GetDirectoryName(options.ExecutablePath) ?? AppContext.BaseDirectory);
-        string description = EscapeXml($"LLMesh local LLM mesh node ({options.ServiceName})");
-
-        var builder = new StringBuilder();
-        builder.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-16\"?>");
-        builder.AppendLine("<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">");
-        builder.AppendLine("  <RegistrationInfo>");
-        builder.AppendLine($"    <Description>{description}</Description>");
-        builder.AppendLine("  </RegistrationInfo>");
-        builder.AppendLine("  <Triggers>");
-        builder.AppendLine("    <LogonTrigger>");
-        builder.AppendLine("      <Enabled>true</Enabled>");
-        builder.AppendLine("    </LogonTrigger>");
-        builder.AppendLine("  </Triggers>");
-        builder.AppendLine("  <Principals>");
-        builder.AppendLine("    <Principal id=\"Author\">");
-        builder.AppendLine("      <LogonType>InteractiveToken</LogonType>");
-        builder.AppendLine("      <RunLevel>LeastPrivilege</RunLevel>");
-        builder.AppendLine("    </Principal>");
-        builder.AppendLine("  </Principals>");
-        builder.AppendLine("  <Settings>");
-        builder.AppendLine("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>");
-        builder.AppendLine("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>");
-        builder.AppendLine("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>");
-        builder.AppendLine("    <AllowHardTerminate>true</AllowHardTerminate>");
-        builder.AppendLine("    <StartWhenAvailable>true</StartWhenAvailable>");
-        builder.AppendLine("    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>");
-        builder.AppendLine("    <Hidden>true</Hidden>");
-        builder.AppendLine("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>");
-        builder.AppendLine("    <RestartOnFailure>");
-        builder.AppendLine("      <Interval>PT1M</Interval>");
-        builder.AppendLine("      <Count>999</Count>");
-        builder.AppendLine("    </RestartOnFailure>");
-        builder.AppendLine("  </Settings>");
-        builder.AppendLine("  <Actions Context=\"Author\">");
-        builder.AppendLine("    <Exec>");
-        builder.AppendLine($"      <Command>{command}</Command>");
-        builder.AppendLine($"      <Arguments>{arguments}</Arguments>");
-        builder.AppendLine($"      <WorkingDirectory>{workingDir}</WorkingDirectory>");
-        builder.AppendLine("    </Exec>");
-        builder.AppendLine("  </Actions>");
-        builder.AppendLine("</Task>");
-        return builder.ToString();
-    }
-
     public static string BuildSystemdUnitFile(ServiceOptions options)
     {
         string workingDir = Path.GetDirectoryName(options.ExecutablePath) ?? AppContext.BaseDirectory;
         string execStart = $"{QuoteArgument(options.ExecutablePath)} {BuildUpArguments(options)}";
-        string wantedBy = options.Scope == ServiceScope.System ? "multi-user.target" : "default.target";
 
         var builder = new StringBuilder();
         builder.AppendLine("[Unit]");
@@ -149,7 +114,7 @@ public static class ServiceCommandLineBuilder
         builder.AppendLine("RestartSec=10");
         builder.AppendLine();
         builder.AppendLine("[Install]");
-        builder.AppendLine($"WantedBy={wantedBy}");
+        builder.AppendLine("WantedBy=multi-user.target");
         return builder.ToString();
     }
 
@@ -160,10 +125,5 @@ public static class ServiceCommandLineBuilder
             value = trimmed;
 
         return $"\"{value}\"";
-    }
-
-    private static string EscapeXml(string value)
-    {
-        return SecurityElement.Escape(value) ?? string.Empty;
     }
 }

@@ -16,8 +16,8 @@
 - **Zero-buffer SSE streaming** — forwards request and response streams with `FlushInterval: -1` (Go) and `HttpCompletionOption.ResponseHeadersRead` + `DisableBuffering()` (C#).
 - **Smart collision routing** — prefers the local node for default model IDs and automatically exposes `model-id@hostname` aliases when multiple PCs host the same model.
 - **Rich CLI** — powered by **Spectre.Console** and **Spectre.Console.Cli** with rounded status/model tables, option validation, and login panels.
-- **Optional background service** — runs as a **user-level Task Scheduler / `systemd --user` service** (no admin required) or a **system-wide Windows Service (SCM) / `systemd` unit** (`--system`).
-- **Windows GUI installer** — self-contained **Inno Setup 6** wizard (`LLMesh-Setup-<version>-win-x64.exe`) with optional `PATH` registration, starter config init, and service setup.
+- **Optional system service** — installs as a real **Windows Service (SCM)** or **Linux `systemd` service** (requiring Administrator/`sudo`) with automatic start at boot and automatic restart on failure.
+- **Windows GUI installer** — self-contained **Inno Setup 6** wizard (`LLMesh-Setup-<version>-win-x64.exe`) with system `PATH` registration, starter config init, and optional Windows Service setup.
 
 ---
 
@@ -53,10 +53,9 @@ LLMesh splits cleanly into two small components:
 
 Run `LLMesh-Setup-<version>-win-x64.exe` (see [Building & Packaging](#building--packaging) to build it from source). The wizard lets you:
 
-- Install **per-user** (`%LOCALAPPDATA%\Programs\LLMesh`, no admin required) or **all-users** (`Program Files\LLMesh`).
-- Add `LLMesh` to `PATH` and create a starter `%APPDATA%\llmesh\config.json`.
-- Optionally install LLMesh as a **user background service** (Task Scheduler at logon) or **system Windows Service** (SCM at boot, all-users install).
-- Launch `llmesh up` immediately on finish to complete first-time Tailscale browser login.
+- Install to `Program Files\LLMesh`, add `LLMesh` to system `PATH`, and create a starter `%ProgramData%\LLMesh\config.json`.
+- Optionally install LLMesh as a **Windows Service (SCM)** that starts automatically at boot with automatic restart on failure.
+- Launch `llmesh up` interactively on finish to complete first-time Tailscale browser login.
 
 ### Option 2: Build & Run from Source (Windows)
 
@@ -148,41 +147,34 @@ When only one node hosts a model, it is exposed by its raw ID (e.g., `qwen2.5-co
 | `llmesh up` | Launch `tsnet-proxy`, handle login, run discovery, and start the `127.0.0.1:11435/v1` gateway. |
 | `llmesh status` | Print a table of discovered mesh nodes, connection types (`direct` / `relay`), and hosted models. |
 | `llmesh models` | Print the aggregated model catalog across the entire mesh. |
-| `llmesh install` | Install and start LLMesh as a background service (alias for `llmesh service install`). |
-| `llmesh uninstall` | Stop and remove the background service (alias for `llmesh service uninstall`). |
-| `llmesh service <cmd>` | Manage the background service: `install`, `uninstall`, `start`, `stop`, `status`. |
+| `llmesh install` | Install and start LLMesh as a system service (requires Administrator/`sudo`; alias for `llmesh service install`). |
+| `llmesh uninstall` | Stop and remove the system service (requires Administrator/`sudo`; alias for `llmesh service uninstall`). |
+| `llmesh service <cmd>` | Manage the system service: `install`, `uninstall`, `start`, `stop`, `status`. |
 
-Common options: `--config <path>`, `--state-dir <path>`, `--hostname <name>`, `--gateway-port <port>`, `--mesh-tag <tag>`, `--no-browser`, `--no-start`, `--force`, `--system`, `--name <name>`, `--log-file <path>`, `--service`, `-h` / `--help`.
+Common options: `--config <path>`, `--state-dir <path>`, `--hostname <name>`, `--gateway-port <port>`, `--mesh-tag <tag>`, `--no-browser`, `--no-start`, `--force`, `--name <name>`, `--log-file <path>`, `--service`, `-h` / `--help`.
 
-### Running as a Background Service
+### Running as a System Service
 
-By default, LLMesh installs as a **user-level background service** with **no admin privileges** (Windows Task Scheduler at logon, or `systemd --user` on Linux):
+LLMesh installs as a real OS service (**Windows Service via SCM**, or **`systemd` unit on Linux**) requiring **Administrator / `sudo`**, giving you boot-time startup and **automatic restart on failure**:
 
 ```powershell
-# Recommended: authenticate Tailscale once interactively before installing
-llmesh up
-
-# Install and start the user background service
+# Run from an elevated terminal (Administrator / sudo)
+# 1. Install and start the service (creates %ProgramData%\LLMesh\config.json on Windows, /etc/llmesh/config.json on Linux)
 llmesh install
 
-# Inspect or control the service
+# 2. Authenticate Tailscale once interactively if needed
+llmesh up --config "C:\ProgramData\LLMesh\config.json"
+
+# 3. Inspect or control the service
 llmesh service status
 llmesh service stop
 llmesh service start
 
-# Remove the service
+# 4. Remove the service
 llmesh uninstall
 ```
 
-Pass `--system` (from an elevated terminal) to register a **system-wide Windows Service (SCM)** or system `systemd` unit that starts at boot:
-
-```powershell
-llmesh install --system
-llmesh service status --system
-llmesh uninstall --system
-```
-
-Service logs are written to `%APPDATA%\llmesh\llmesh.log` (or beside your custom `--config` file). If Tailscale requires login when running headless, the login URL is logged there.
+Service logs are written to `%ProgramData%\LLMesh\llmesh.log` on Windows (`/var/log/llmesh/llmesh.log` on Linux), or beside your custom `--config` file. If Tailscale requires login when running headless, the login URL is logged there.
 
 ---
 
@@ -277,7 +269,7 @@ Output: `artifacts\installer\LLMesh-Setup-0.1.0-win-x64.exe` (self-contained `wi
 Silent install example:
 
 ```powershell
-.\LLMesh-Setup-0.1.0-win-x64.exe /VERYSILENT /TASKS="addtopath,initconfig,service_user,service_start"
+.\LLMesh-Setup-0.1.0-win-x64.exe /VERYSILENT /TASKS="addtopath,initconfig,installservice,service_start"
 ```
 
 ### Manual step-by-step build

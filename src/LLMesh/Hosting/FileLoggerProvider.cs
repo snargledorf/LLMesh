@@ -25,7 +25,31 @@ public sealed class FileLoggerProvider : ILoggerProvider
     internal void WriteLine(string line)
     {
         lock (_writeLock)
-            File.AppendAllText(_filePath, line + Environment.NewLine);
+        {
+            try
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    var options = new FileStreamOptions
+                    {
+                        Mode = FileMode.Append,
+                        Access = FileAccess.Write,
+                        Share = FileShare.ReadWrite,
+                        UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                    };
+                    using var stream = new FileStream(_filePath, options);
+                    using var writer = new StreamWriter(stream);
+                    writer.WriteLine(line);
+                    return;
+                }
+
+                File.AppendAllText(_filePath, line + Environment.NewLine);
+            }
+            catch (IOException)
+            {
+                // Avoid crashing request handlers if another process briefly locks the log file.
+            }
+        }
     }
 
     private sealed class FileLogger(string categoryName, FileLoggerProvider provider) : ILogger

@@ -13,9 +13,9 @@ public sealed class ServiceInstallCommand(IServiceManager serviceManager, IAnsiC
         ServiceInstallSettings settings,
         CancellationToken cancellationToken)
     {
-        string configPath = string.IsNullOrWhiteSpace(settings.ConfigPath)
-            ? ConfigStore.GetDefaultConfigPath()
-            : Path.GetFullPath(settings.ConfigPath);
+        string configPath = !string.IsNullOrWhiteSpace(settings.ConfigPath)
+            ? Path.GetFullPath(settings.ConfigPath)
+            : ConfigStore.GetSystemConfigPath();
 
         if (!File.Exists(configPath))
         {
@@ -31,19 +31,21 @@ public sealed class ServiceInstallCommand(IServiceManager serviceManager, IAnsiC
             console.MarkupLine($"[green]Created starter configuration at[/] [bold]{Markup.Escape(configPath)}[/].");
         }
 
-        string configDir = Path.GetDirectoryName(configPath) ?? ConfigStore.GetConfigDirectory();
-        string stateDir = string.IsNullOrWhiteSpace(settings.StateDir)
-            ? Path.Combine(configDir, "tsnet")
-            : Path.GetFullPath(settings.StateDir);
-        string logFilePath = Path.Combine(configDir, "llmesh.log");
+        string configDir = Path.GetDirectoryName(configPath) ?? ConfigStore.GetSystemConfigDirectory();
+        string stateDir = !string.IsNullOrWhiteSpace(settings.StateDir)
+            ? Path.GetFullPath(settings.StateDir)
+            : string.IsNullOrWhiteSpace(settings.ConfigPath)
+                ? ConfigStore.GetSystemStateDirectory()
+                : Path.Combine(configDir, "tsnet");
+        string logFilePath = string.IsNullOrWhiteSpace(settings.ConfigPath)
+            ? ConfigStore.GetSystemLogFilePath()
+            : Path.Combine(configDir, "llmesh.log");
 
         (string executable, string? prefixArg) = ServiceCommandLineBuilder.ResolveHostProcess();
-        ServiceScope scope = settings.System ? ServiceScope.System : ServiceScope.User;
 
         var options = new ServiceOptions
         {
             ServiceName = settings.ServiceName,
-            Scope = scope,
             ExecutablePath = executable,
             HostArgumentsPrefix = prefixArg,
             ConfigPath = configPath,
@@ -74,7 +76,6 @@ public sealed class ServiceInstallCommand(IServiceManager serviceManager, IAnsiC
         summary.AddColumn("Setting");
         summary.AddColumn("Value");
         summary.AddRow("Service Name", Markup.Escape(options.ServiceName));
-        summary.AddRow("Scope", options.Scope == ServiceScope.System ? "system" : "user");
         summary.AddRow("Config", Markup.Escape(options.ConfigPath));
         summary.AddRow("State Dir", Markup.Escape(options.StateDir));
         summary.AddRow("Log File", Markup.Escape(options.LogFilePath));
@@ -84,7 +85,9 @@ public sealed class ServiceInstallCommand(IServiceManager serviceManager, IAnsiC
         if (!hasSavedState)
         {
             console.MarkupLine(
-                "[yellow]Note:[/] No saved Tailscale state was found yet. Run [bold]llmesh up[/] once interactively to sign in, or inspect the login URL in [cyan]" +
+                "[yellow]Note:[/] No saved Tailscale state was found yet. Run [bold]llmesh up --config \"" +
+                Markup.Escape(configPath) +
+                "\"[/] once interactively to sign in, or inspect the login URL in [cyan]" +
                 Markup.Escape(logFilePath) +
                 "[/].");
         }
@@ -101,10 +104,8 @@ public sealed class ServiceUninstallCommand(IServiceManager serviceManager, IAns
         ServiceBaseSettings settings,
         CancellationToken cancellationToken)
     {
-        ServiceScope scope = settings.System ? ServiceScope.System : ServiceScope.User;
         ServiceOperationResult result = await serviceManager.UninstallAsync(
             settings.ServiceName,
-            scope,
             cancellationToken);
 
         if (!result.Succeeded)
@@ -126,10 +127,8 @@ public sealed class ServiceStartCommand(IServiceManager serviceManager, IAnsiCon
         ServiceBaseSettings settings,
         CancellationToken cancellationToken)
     {
-        ServiceScope scope = settings.System ? ServiceScope.System : ServiceScope.User;
         ServiceOperationResult result = await serviceManager.StartAsync(
             settings.ServiceName,
-            scope,
             cancellationToken);
 
         if (!result.Succeeded)
@@ -151,10 +150,8 @@ public sealed class ServiceStopCommand(IServiceManager serviceManager, IAnsiCons
         ServiceBaseSettings settings,
         CancellationToken cancellationToken)
     {
-        ServiceScope scope = settings.System ? ServiceScope.System : ServiceScope.User;
         ServiceOperationResult result = await serviceManager.StopAsync(
             settings.ServiceName,
-            scope,
             cancellationToken);
 
         if (!result.Succeeded)
@@ -176,10 +173,8 @@ public sealed class ServiceStatusCommand(IServiceManager serviceManager, IAnsiCo
         ServiceBaseSettings settings,
         CancellationToken cancellationToken)
     {
-        ServiceScope scope = settings.System ? ServiceScope.System : ServiceScope.User;
         ServiceRuntimeStatus status = await serviceManager.GetStatusAsync(
             settings.ServiceName,
-            scope,
             cancellationToken);
 
         var table = new Table
@@ -187,7 +182,6 @@ public sealed class ServiceStatusCommand(IServiceManager serviceManager, IAnsiCo
             Border = TableBorder.Rounded
         };
         table.AddColumn("Service Name");
-        table.AddColumn("Scope");
         table.AddColumn("Backend");
         table.AddColumn("Installed");
         table.AddColumn("State");
@@ -201,7 +195,6 @@ public sealed class ServiceStatusCommand(IServiceManager serviceManager, IAnsiCo
 
         table.AddRow(
             Markup.Escape(status.ServiceName),
-            status.Scope == ServiceScope.System ? "system" : "user",
             Markup.Escape(status.BackendName),
             installedMarkup,
             stateMarkup);

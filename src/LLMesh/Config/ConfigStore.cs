@@ -37,6 +37,35 @@ public static class ConfigStore
         return Path.Combine(GetConfigDirectory(), "tsnet");
     }
 
+    public static string GetSystemConfigDirectory()
+    {
+        if (OperatingSystem.IsWindows())
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LLMesh");
+
+        return "/etc/llmesh";
+    }
+
+    public static string GetSystemConfigPath()
+    {
+        return Path.Combine(GetSystemConfigDirectory(), "config.json");
+    }
+
+    public static string GetSystemStateDirectory()
+    {
+        if (OperatingSystem.IsWindows())
+            return Path.Combine(GetSystemConfigDirectory(), "tsnet");
+
+        return "/var/lib/llmesh/tsnet";
+    }
+
+    public static string GetSystemLogFilePath()
+    {
+        if (OperatingSystem.IsWindows())
+            return Path.Combine(GetSystemConfigDirectory(), "llmesh.log");
+
+        return "/var/log/llmesh/llmesh.log";
+    }
+
     public static LLMeshConfig Load(string? path = null)
     {
         string resolvedPath = string.IsNullOrWhiteSpace(path) ? GetDefaultConfigPath() : path;
@@ -59,10 +88,29 @@ public static class ConfigStore
         string resolvedPath = string.IsNullOrWhiteSpace(path) ? GetDefaultConfigPath() : path;
         string? directory = Path.GetDirectoryName(resolvedPath);
         if (!string.IsNullOrWhiteSpace(directory))
-            Directory.CreateDirectory(directory);
+        {
+            if (OperatingSystem.IsWindows())
+                Directory.CreateDirectory(directory);
+            else
+                Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
 
         string json = JsonSerializer.Serialize(config, WriteOptions);
-        File.WriteAllText(resolvedPath, json);
+        if (OperatingSystem.IsWindows())
+        {
+            File.WriteAllText(resolvedPath, json);
+            return;
+        }
+
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.Create,
+            Access = FileAccess.Write,
+            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+        };
+        using var stream = new FileStream(resolvedPath, options);
+        using var writer = new StreamWriter(stream);
+        writer.Write(json);
     }
 
     public static LLMeshConfig CreateStarterConfig()

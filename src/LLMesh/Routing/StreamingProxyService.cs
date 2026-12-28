@@ -17,6 +17,13 @@ public sealed class StreamingProxyService(
     HttpClient proxiedHttpClient,
     ILogger<StreamingProxyService> logger)
 {
+    private static readonly HashSet<string> AllowedInferencePaths = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "/chat/completions",
+        "/completions",
+        "/embeddings"
+    };
+
     private static readonly HashSet<string> HopByHopHeaders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "Connection",
@@ -37,6 +44,30 @@ public sealed class StreamingProxyService(
         string endpointPath,
         CancellationToken cancellationToken)
     {
+        if (!IsAllowedInferencePath(endpointPath))
+        {
+            await WriteOpenAiErrorAsync(
+                context,
+                StatusCodes.Status404NotFound,
+                $"Route '/v1{endpointPath}' is not supported.",
+                "invalid_request_error",
+                "route_not_found",
+                cancellationToken);
+            return;
+        }
+
+        if (!IsJsonContentType(context.Request.ContentType))
+        {
+            await WriteOpenAiErrorAsync(
+                context,
+                StatusCodes.Status415UnsupportedMediaType,
+                "Content-Type must be 'application/json'.",
+                "invalid_request_error",
+                "unsupported_media_type",
+                cancellationToken);
+            return;
+        }
+
         (byte[] rawBody, JsonObject? jsonObject, string? requestedModel, string? parseError) =
             await ReadRequestBodyWithModelAsync(context.Request, cancellationToken);
 
@@ -92,14 +123,27 @@ public sealed class StreamingProxyService(
         string relativeV1Path,
         CancellationToken cancellationToken)
     {
-        if (!HttpMethods.IsPost(context.Request.Method))
+        string normalizedPath = relativeV1Path.StartsWith('/') ? relativeV1Path : $"/{relativeV1Path}";
+        if (!HttpMethods.IsPost(context.Request.Method) || !IsAllowedInferencePath(normalizedPath))
         {
             await WriteOpenAiErrorAsync(
                 context,
                 StatusCodes.Status404NotFound,
-                $"Route '/v1/{relativeV1Path}' is not supported on this mesh node.",
+                $"Route '/v1{normalizedPath}' is not supported on this mesh node.",
                 "invalid_request_error",
                 "route_not_found",
+                cancellationToken);
+            return;
+        }
+
+        if (!IsJsonContentType(context.Request.ContentType))
+        {
+            await WriteOpenAiErrorAsync(
+                context,
+                StatusCodes.Status415UnsupportedMediaType,
+                "Content-Type must be 'application/json'.",
+                "invalid_request_error",
+                "unsupported_media_type",
                 cancellationToken);
             return;
         }
@@ -133,7 +177,6 @@ public sealed class StreamingProxyService(
         }
 
         byte[] forwardBody = RewriteModelIfNeeded(rawBody, jsonObject, requestedModel, localModel.Id);
-        string normalizedPath = relativeV1Path.StartsWith('/') ? relativeV1Path : $"/{relativeV1Path}";
         string targetUrl = $"{localModel.BackendBaseUrl.TrimEnd('/')}{normalizedPath}";
 
         using HttpRequestMessage upstreamRequest = BuildUpstreamRequest(
@@ -278,6 +321,29 @@ public sealed class StreamingProxyService(
 
         jsonObject["model"] = upstreamModelId;
         return Encoding.UTF8.GetBytes(jsonObject.ToJsonString());
+    }
+
+    private static bool IsAllowedInferencePath(string path)
+    {
+        if (string.IsNullOrEmpty(path) ||
+            path.Contains('\\') ||
+            path.Contains("..", StringComparison.Ordinal) ||
+            path.Contains('?') ||
+            path.Contains('#'))
+            return false;
+
+        return AllowedInferencePaths.Contains(path);
+    }
+
+    private static bool IsJsonContentType(string? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType))
+            return false;
+
+        if (!MediaTypeHeaderValue.TryParse(contentType, out MediaTypeHeaderValue? parsed))
+            return false;
+
+        return string.Equals(parsed.MediaType, "application/json", StringComparison.OrdinalIgnoreCase);
     }
 
     private static HttpRequestMessage BuildUpstreamRequest(

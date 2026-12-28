@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using LLMesh.Models;
 using LLMesh.Models.Dtos;
@@ -43,7 +45,8 @@ public sealed class PeerDiscoveryClient(
         if (string.IsNullOrWhiteSpace(targetHost))
             return null;
 
-        string targetBaseUrl = $"http://{targetHost}:{meshPort}";
+        string formattedHost = FormatUriHost(targetHost);
+        string targetBaseUrl = $"http://{formattedHost}:{meshPort}";
         string statusUrl = $"{targetBaseUrl}/_llmesh/status";
 
         try
@@ -66,10 +69,11 @@ public sealed class PeerDiscoveryClient(
             if (dto == null)
                 return null;
 
-            string nodeHostname = string.IsNullOrWhiteSpace(dto.Hostname) ? peer.Hostname : dto.Hostname;
+            // Always derive identity from Tailscale-authenticated peer metadata rather than untrusted payload fields.
+            string authoritativeHostname = GetAuthoritativeHostname(peer);
             return new NodeStatus
             {
-                Hostname = nodeHostname,
+                Hostname = authoritativeHostname,
                 IsLocal = false,
                 IsOnline = true,
                 ConnectionType = peer.ConnectionType,
@@ -89,5 +93,31 @@ public sealed class PeerDiscoveryClient(
             logger.LogDebug(ex, "Peer {Host} ({Url}) is not reachable as an LLMesh node.", peer.Hostname, statusUrl);
             return null;
         }
+    }
+
+    private static string GetAuthoritativeHostname(MeshPeer peer)
+    {
+        if (!string.IsNullOrWhiteSpace(peer.DnsName))
+        {
+            string trimmed = peer.DnsName.Trim().TrimEnd('.');
+            int dotIndex = trimmed.IndexOf('.');
+            string label = dotIndex > 0 ? trimmed[..dotIndex] : trimmed;
+            if (!string.IsNullOrWhiteSpace(label))
+                return label;
+        }
+
+        if (!string.IsNullOrWhiteSpace(peer.Hostname))
+            return peer.Hostname.Trim();
+
+        return peer.TailscaleIp;
+    }
+
+    private static string FormatUriHost(string host)
+    {
+        string trimmed = host.Trim();
+        if (IPAddress.TryParse(trimmed, out IPAddress? ip) && ip.AddressFamily == AddressFamily.InterNetworkV6)
+            return $"[{ip}]";
+
+        return trimmed;
     }
 }

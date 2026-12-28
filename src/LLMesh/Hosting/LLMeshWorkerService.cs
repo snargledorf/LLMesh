@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using LLMesh.Config;
 using LLMesh.Discovery;
 using LLMesh.Models;
@@ -14,14 +15,21 @@ public sealed class LLMeshWorkerService(
     ILoggerFactory loggerFactory,
     ILogger<LLMeshWorkerService> logger) : BackgroundService
 {
+    public bool HasFaulted { get; private set; }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        string controlToken = RandomNumberGenerator.GetHexString(64);
+        string inboundToken = RandomNumberGenerator.GetHexString(64);
+
         using HttpClient directHttpClient = LLMeshHostBuilder.CreateDirectHttpClient();
-        using HttpClient proxiedHttpClient = LLMeshHostBuilder.CreateProxiedHttpClient(config.ControlPort);
-        var sidecarClient = new SidecarClient(directHttpClient, config.ControlPort);
+        using HttpClient proxiedHttpClient = LLMeshHostBuilder.CreateProxiedHttpClient(config.ControlPort, controlToken);
+        var sidecarClient = new SidecarClient(directHttpClient, config.ControlPort, controlToken);
         await using var sidecarManager = new SidecarProcessManager(
             config,
-            loggerFactory.CreateLogger<SidecarProcessManager>());
+            loggerFactory.CreateLogger<SidecarProcessManager>(),
+            controlToken,
+            inboundToken);
 
         var catalog = new ModelCatalog(config.Hostname);
         var proxyService = new StreamingProxyService(
@@ -51,7 +59,8 @@ public sealed class LLMeshWorkerService(
         await using WebApplication inboundApp = LLMeshHostBuilder.BuildInboundMeshApp(
             config.MeshPort,
             catalog,
-            proxyService);
+            proxyService,
+            requiredInboundToken: inboundToken);
 
         if (console != null)
             console.MarkupLine($"Starting LLMesh node [bold cyan]{Markup.Escape(config.Hostname)}[/]...");
@@ -109,6 +118,12 @@ public sealed class LLMeshWorkerService(
         catch (OperationCanceledException)
         {
             // Cancelled during startup or shutdown.
+        }
+        catch (Exception ex)
+        {
+            HasFaulted = true;
+            logger.LogCritical(ex, "LLMesh node {Hostname} encountered a fatal error.", config.Hostname);
+            throw;
         }
         finally
         {

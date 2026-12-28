@@ -1,22 +1,30 @@
+using System.Net.Http.Headers;
 using System.Text.Json;
 using LLMesh.Models;
 using LLMesh.Models.Dtos;
 
 namespace LLMesh.Sidecar;
 
-public sealed class SidecarClient(HttpClient httpClient, int controlPort) : ISidecarClient
+public sealed class SidecarClient(HttpClient httpClient, int controlPort, string? controlToken = null) : ISidecarClient
 {
     private readonly string _peersUrl = $"http://127.0.0.1:{controlPort}/peers";
 
     public async Task<SidecarStatus> GetStatusAsync(CancellationToken cancellationToken)
     {
-        using HttpResponseMessage response = await httpClient.GetAsync(_peersUrl, cancellationToken);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, _peersUrl);
+        if (!string.IsNullOrEmpty(controlToken))
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", controlToken);
+
+        using HttpResponseMessage response = await httpClient.SendAsync(request, timeoutCts.Token);
         response.EnsureSuccessStatusCode();
 
-        await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        await using Stream stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token);
         SidecarPeersResponseDto? dto = await JsonSerializer.DeserializeAsync<SidecarPeersResponseDto>(
             stream,
-            cancellationToken: cancellationToken);
+            cancellationToken: timeoutCts.Token);
 
         if (dto == null)
             return new SidecarStatus();

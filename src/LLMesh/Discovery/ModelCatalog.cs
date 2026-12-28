@@ -26,9 +26,17 @@ public sealed class ModelCatalog(string localHostname)
         {
             var updated = new List<NodeStatus>(remoteNodes.Count);
             foreach (NodeStatus node in remoteNodes)
-                updated.Add(CloneNode(node));
+            {
+                if (string.Equals(node.Hostname, _localNode.Hostname, StringComparison.OrdinalIgnoreCase))
+                    continue;
 
-            _remoteNodes = updated;
+                updated.Add(CloneNode(node));
+            }
+
+            _remoteNodes = updated
+                .OrderBy(n => n.Hostname, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(n => n.TargetBaseUrl, StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
     }
 
@@ -224,10 +232,12 @@ public sealed class ModelCatalog(string localHostname)
             map[modelId] = list;
         }
 
-        bool duplicateOnSameHost = list.Any(p =>
-            string.Equals(p.Hostname, source.Hostname, StringComparison.OrdinalIgnoreCase));
+        bool duplicateSource = list.Any(p =>
+            p.IsLocal == source.IsLocal &&
+            string.Equals(p.Hostname, source.Hostname, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(p.RemoteNodeBaseUrl, source.RemoteNodeBaseUrl, StringComparison.OrdinalIgnoreCase));
 
-        if (!duplicateOnSameHost)
+        if (!duplicateSource)
             list.Add(source);
     }
 
