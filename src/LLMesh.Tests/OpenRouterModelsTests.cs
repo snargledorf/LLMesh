@@ -1,0 +1,481 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
+using LLMesh.Cli;
+using LLMesh.Config;
+using LLMesh.Discovery;
+using LLMesh.Models;
+using LLMesh.Routing;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Spectre.Console;
+using Spectre.Console.Cli;
+
+namespace LLMesh.Tests;
+
+public sealed class OpenRouterModelsTests
+{
+    [Fact]
+    public async Task LocalBackendPoller_ExtractsContextLengthFromOpenRouterVllmAndLlamaCpp()
+    {
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "openai/gpt-4o",
+                        name = "OpenAI: GPT-4o",
+                        description = "Flagship multimodal model",
+                        created = 1715360000L,
+                        context_length = 128000,
+                        top_provider = new
+                        {
+                            context_length = 128000,
+                            max_completion_tokens = 16384
+                        }
+                    },
+                    new
+                    {
+                        id = "nested-ctx-model",
+                        top_provider = new
+                        {
+                            context_length = 65536,
+                            max_completion_tokens = 4096
+                        }
+                    },
+                    new
+                    {
+                        id = "vllm-model",
+                        max_model_len = 32768
+                    },
+                    new
+                    {
+                        id = "llama-ctx-model",
+                        owned_by = "llamacpp",
+                        meta = new
+                        {
+                            n_ctx = 8192,
+                            n_ctx_train = 131072
+                        }
+                    },
+                    new
+                    {
+                        id = "llama-train-only",
+                        owned_by = "llamacpp",
+                        meta = new
+                        {
+                            n_ctx_train = 131072
+                        }
+                    }
+                }
+            }));
+
+            app.MapGet("/props", () => Results.Json(new
+            {
+                default_generation_settings = new
+                {
+                    n_ctx = 16384
+                }
+            }));
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+        var backends = new List<BackendConfig>
+        {
+            new BackendConfig { Name = "Multi", BaseUrl = $"{GetServerUrl(mockServer)}/v1", Enabled = true }
+        };
+
+        (List<string> online, List<BackendModel> models) = await poller.PollAsync(backends, CancellationToken.None);
+
+        Assert.Single(online);
+        Assert.Equal(5, models.Count);
+
+        BackendModel gpt4o = models.Single(m => m.Id == "openai/gpt-4o");
+        Assert.Equal("OpenAI: GPT-4o", gpt4o.Name);
+        Assert.Equal("Flagship multimodal model", gpt4o.Description);
+        Assert.Equal(1715360000L, gpt4o.Created);
+        Assert.Equal(128000, gpt4o.ContextLength);
+        Assert.Equal(16384, gpt4o.MaxCompletionTokens);
+
+        BackendModel nested = models.Single(m => m.Id == "nested-ctx-model");
+        Assert.Equal(65536, nested.ContextLength);
+        Assert.Equal(4096, nested.MaxCompletionTokens);
+
+        BackendModel vllm = models.Single(m => m.Id == "vllm-model");
+        Assert.Equal(32768, vllm.ContextLength);
+
+        BackendModel llamaActive = models.Single(m => m.Id == "llama-ctx-model");
+        Assert.Equal(8192, llamaActive.ContextLength);
+
+        BackendModel llamaTrainOnly = models.Single(m => m.Id == "llama-train-only");
+        Assert.Equal(16384, llamaTrainOnly.ContextLength);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_EnrichesFromLmStudioNativeEndpoint()
+    {
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "qwen3-loaded", @object = "model" },
+                    new { id = "qwen3-unloaded", @object = "model" }
+                }
+            }));
+
+            app.MapGet("/api/v0/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "qwen3-loaded",
+                        max_context_length = 262144,
+                        loaded_context_length = 81920
+                    },
+                    new
+                    {
+                        id = "qwen3-unloaded",
+                        max_context_length = 131072
+                    }
+                }
+            }));
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+        var backends = new List<BackendConfig>
+        {
+            new BackendConfig { Name = "LM Studio", BaseUrl = $"{GetServerUrl(mockServer)}/v1", Enabled = true }
+        };
+
+        (_, List<BackendModel> models) = await poller.PollAsync(backends, CancellationToken.None);
+
+        Assert.Equal(81920, models.Single(m => m.Id == "qwen3-loaded").ContextLength);
+        Assert.Equal(131072, models.Single(m => m.Id == "qwen3-unloaded").ContextLength);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_EnrichesFromOllamaPsAndShowEndpoints()
+    {
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "loaded-model:latest", owned_by = "library" },
+                    new { id = "num-ctx-model:latest", owned_by = "library" },
+                    new { id = "info-model:latest", owned_by = "library" }
+                }
+            }));
+
+            app.MapGet("/api/ps", () => Results.Json(new
+            {
+                models = new object[]
+                {
+                    new
+                    {
+                        name = "loaded-model:latest",
+                        model = "loaded-model:latest",
+                        context_length = 4096
+                    }
+                }
+            }));
+
+            app.MapPost("/api/show", async (HttpContext ctx) =>
+            {
+                using JsonDocument body = await JsonDocument.ParseAsync(ctx.Request.Body);
+                string modelName = body.RootElement.GetProperty("model").GetString() ?? string.Empty;
+
+                if (modelName == "num-ctx-model:latest")
+                {
+                    return Results.Json(new
+                    {
+                        parameters = "temperature 0.7\nnum_ctx 12288",
+                        model_info = new Dictionary<string, object>
+                        {
+                            ["llama.context_length"] = 131072
+                        }
+                    });
+                }
+
+                return Results.Json(new
+                {
+                    parameters = "temperature 0.7",
+                    model_info = new Dictionary<string, object>
+                    {
+                        ["gemma4.context_length"] = 131072
+                    }
+                });
+            });
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+        var backends = new List<BackendConfig>
+        {
+            new BackendConfig { Name = "Ollama", BaseUrl = $"{GetServerUrl(mockServer)}/v1", Enabled = true }
+        };
+
+        (_, List<BackendModel> models) = await poller.PollAsync(backends, CancellationToken.None);
+
+        Assert.Equal(4096, models.Single(m => m.Id == "loaded-model:latest").ContextLength);
+        Assert.Equal(12288, models.Single(m => m.Id == "num-ctx-model:latest").ContextLength);
+        Assert.Equal(131072, models.Single(m => m.Id == "info-model:latest").ContextLength);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_SkipsNativeProbesForApiV1Endpoints()
+    {
+        bool nativeProbeHit = false;
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/api/v1/models", () => Results.Json(new
+            {
+                data = new object[]
+                {
+                    new { id = "remote-unknown-ctx" }
+                }
+            }));
+
+            app.MapGet("/api/api/v0/models", () =>
+            {
+                nativeProbeHit = true;
+                return Results.NotFound();
+            });
+            app.MapGet("/api/api/ps", () =>
+            {
+                nativeProbeHit = true;
+                return Results.NotFound();
+            });
+            app.MapGet("/api/props", () =>
+            {
+                nativeProbeHit = true;
+                return Results.NotFound();
+            });
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+        var backends = new List<BackendConfig>
+        {
+            new BackendConfig { Name = "OpenRouter", BaseUrl = $"{GetServerUrl(mockServer)}/api/v1", Enabled = true }
+        };
+
+        (_, List<BackendModel> models) = await poller.PollAsync(backends, CancellationToken.None);
+
+        Assert.False(nativeProbeHit);
+        Assert.Single(models);
+        Assert.Null(models[0].ContextLength);
+    }
+
+    [Fact]
+    public async Task GatewayModelsEndpoint_ReturnsOpenRouterFormatAndOmitsUnknownContextLength()
+    {
+        var catalog = new ModelCatalog("workstation");
+        catalog.UpdateLocalNode(new NodeStatus
+        {
+            Hostname = "workstation",
+            IsLocal = true,
+            IsOnline = true,
+            LocalModels = new List<BackendModel>
+            {
+                new BackendModel
+                {
+                    Id = "known-ctx",
+                    Name = "Known Context Model",
+                    Description = "Model with full metadata",
+                    BackendName = "LM Studio",
+                    BackendBaseUrl = "http://127.0.0.1:1234/v1",
+                    Created = 1715360000L,
+                    ContextLength = 128000,
+                    MaxCompletionTokens = 8192
+                },
+                new BackendModel
+                {
+                    Id = "unknown-ctx",
+                    BackendName = "Custom",
+                    BackendBaseUrl = "http://127.0.0.1:9000/v1"
+                }
+            },
+            ModelIds = new List<string> { "known-ctx", "unknown-ctx" }
+        });
+
+        using var directClient = new HttpClient();
+        using var proxiedClient = new HttpClient();
+        var proxyService = new StreamingProxyService(
+            directClient,
+            proxiedClient,
+            NullLogger<StreamingProxyService>.Instance);
+
+        await using WebApplication gateway = LLMeshHostBuilder.BuildGatewayApp(0, catalog, proxyService, LogLevel.Warning);
+        await gateway.StartAsync();
+
+        string json = await directClient.GetStringAsync($"{GetServerUrl(gateway)}/v1/models");
+        using JsonDocument doc = JsonDocument.Parse(json);
+
+        Assert.Equal("list", doc.RootElement.GetProperty("object").GetString());
+        JsonElement data = doc.RootElement.GetProperty("data");
+        Assert.Equal(2, data.GetArrayLength());
+
+        JsonElement known = data.EnumerateArray().Single(m => m.GetProperty("id").GetString() == "known-ctx");
+        Assert.Equal("Known Context Model", known.GetProperty("name").GetString());
+        Assert.Equal("model", known.GetProperty("object").GetString());
+        Assert.Equal(1715360000L, known.GetProperty("created").GetInt64());
+        Assert.Equal("workstation", known.GetProperty("owned_by").GetString());
+        Assert.Equal("Model with full metadata", known.GetProperty("description").GetString());
+        Assert.Equal(128000, known.GetProperty("context_length").GetInt32());
+        Assert.Equal("text->text", known.GetProperty("architecture").GetProperty("modality").GetString());
+        Assert.Equal("0", known.GetProperty("pricing").GetProperty("prompt").GetString());
+        Assert.Equal(128000, known.GetProperty("top_provider").GetProperty("context_length").GetInt32());
+        Assert.Equal(8192, known.GetProperty("top_provider").GetProperty("max_completion_tokens").GetInt32());
+        Assert.False(known.GetProperty("top_provider").GetProperty("is_moderated").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, known.GetProperty("per_request_limits").ValueKind);
+
+        JsonElement unknown = data.EnumerateArray().Single(m => m.GetProperty("id").GetString() == "unknown-ctx");
+        Assert.Equal("unknown-ctx", unknown.GetProperty("name").GetString());
+        Assert.Equal("Hosted on workstation", unknown.GetProperty("description").GetString());
+        Assert.False(unknown.TryGetProperty("context_length", out _));
+        Assert.False(unknown.GetProperty("top_provider").TryGetProperty("context_length", out _));
+        Assert.False(unknown.GetProperty("top_provider").TryGetProperty("max_completion_tokens", out _));
+    }
+
+    [Fact]
+    public async Task PeerDiscoveryAndGateway_PropagateRemoteMetadataAndSupportLegacyPeers()
+    {
+        var remoteCatalog = new ModelCatalog("gpu-rig");
+        remoteCatalog.UpdateLocalNode(new NodeStatus
+        {
+            Hostname = "gpu-rig",
+            IsLocal = true,
+            IsOnline = true,
+            OnlineBackends = new List<string> { "Ollama" },
+            LocalModels = new List<BackendModel>
+            {
+                new BackendModel
+                {
+                    Id = "qwen3-coder",
+                    Name = "Qwen3 Coder",
+                    Description = "Remote coding model",
+                    Created = 1720000000L,
+                    ContextLength = 65536,
+                    MaxCompletionTokens = 8192,
+                    BackendName = "Ollama",
+                    BackendBaseUrl = "http://127.0.0.1:11434/v1"
+                }
+            },
+            ModelIds = new List<string> { "qwen3-coder" }
+        });
+
+        using var directClient = new HttpClient();
+        var proxyService = new StreamingProxyService(
+            directClient,
+            directClient,
+            NullLogger<StreamingProxyService>.Instance);
+
+        await using WebApplication remoteInbound = LLMeshHostBuilder.BuildInboundMeshApp(0, remoteCatalog, proxyService, LogLevel.Warning);
+        await remoteInbound.StartAsync();
+        int remotePort = new Uri(GetServerUrl(remoteInbound)).Port;
+
+        await using WebApplication legacyPeer = CreateMockApp(app =>
+        {
+            app.MapGet("/_llmesh/status", () => Results.Json(new
+            {
+                hostname = "legacy-box",
+                onlineBackends = new[] { "Legacy" },
+                models = new[] { "legacy-model" }
+            }));
+        });
+        await legacyPeer.StartAsync();
+        int legacyPort = new Uri(GetServerUrl(legacyPeer)).Port;
+
+        var discoveryRemote = new PeerDiscoveryClient(directClient, remotePort, NullLogger<PeerDiscoveryClient>.Instance);
+        var discoveryLegacy = new PeerDiscoveryClient(directClient, legacyPort, NullLogger<PeerDiscoveryClient>.Instance);
+
+        List<NodeStatus> discoveredRemote = await discoveryRemote.PollPeersAsync(new List<MeshPeer>
+        {
+            new MeshPeer { Hostname = "gpu-rig", DnsName = "gpu-rig.tail.ts.net", TailscaleIp = "127.0.0.1", IsOnline = true }
+        }, CancellationToken.None);
+
+        List<NodeStatus> discoveredLegacy = await discoveryLegacy.PollPeersAsync(new List<MeshPeer>
+        {
+            new MeshPeer { Hostname = "legacy-box", DnsName = "legacy-box.tail.ts.net", TailscaleIp = "127.0.0.1", IsOnline = true }
+        }, CancellationToken.None);
+
+        var localCatalog = new ModelCatalog("local-pc");
+        localCatalog.UpdateRemoteNodes(discoveredRemote.Concat(discoveredLegacy).ToList());
+
+        int gatewayPort = GetFreeLoopbackPort();
+        await using WebApplication gateway = LLMeshHostBuilder.BuildGatewayApp(gatewayPort, localCatalog, proxyService, LogLevel.Warning);
+        await gateway.StartAsync();
+
+        string json = await directClient.GetStringAsync($"http://127.0.0.1:{gatewayPort}/v1/models");
+        using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement data = doc.RootElement.GetProperty("data");
+
+        JsonElement remoteModel = data.EnumerateArray().Single(m => m.GetProperty("id").GetString() == "qwen3-coder");
+        Assert.Equal("Qwen3 Coder", remoteModel.GetProperty("name").GetString());
+        Assert.Equal("Remote coding model", remoteModel.GetProperty("description").GetString());
+        Assert.Equal(1720000000L, remoteModel.GetProperty("created").GetInt64());
+        Assert.Equal(65536, remoteModel.GetProperty("context_length").GetInt32());
+        Assert.Equal(8192, remoteModel.GetProperty("top_provider").GetProperty("max_completion_tokens").GetInt32());
+
+        JsonElement legacyModel = data.EnumerateArray().Single(m => m.GetProperty("id").GetString() == "legacy-model");
+        Assert.Equal("legacy-model", legacyModel.GetProperty("name").GetString());
+        Assert.False(legacyModel.TryGetProperty("context_length", out _));
+
+        using var writer = new StringWriter();
+        IAnsiConsole console = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Out = new AnsiConsoleOutput(writer)
+        });
+        CommandApp cliApp = LLMeshCommandApp.Create(console, directClient);
+        int exitCode = cliApp.Run(new[] { "models", "--gateway-port", gatewayPort.ToString() });
+        string cliOutput = writer.ToString();
+
+        Assert.Equal(0, exitCode);
+        Assert.Contains("Context", cliOutput);
+        Assert.Contains("65,536", cliOutput);
+    }
+
+    private static WebApplication CreateMockApp(Action<WebApplication> configure)
+    {
+        WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        WebApplication app = builder.Build();
+        configure(app);
+        return app;
+    }
+
+    private static string GetServerUrl(WebApplication app)
+    {
+        return app.Urls.First();
+    }
+
+    private static int GetFreeLoopbackPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+}

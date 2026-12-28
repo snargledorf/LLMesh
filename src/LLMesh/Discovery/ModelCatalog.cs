@@ -121,11 +121,15 @@ public sealed class ModelCatalog(string localHostname)
             AddSource(allProviders, localModel.Id, new NodeModelSource
             {
                 ModelId = localModel.Id,
+                Name = localModel.Name,
+                Description = localModel.Description,
                 Hostname = _localNode.Hostname,
                 IsLocal = true,
                 BackendBaseUrl = localModel.BackendBaseUrl,
                 BackendApiKey = localModel.ApiKey,
-                Created = localModel.Created
+                Created = localModel.Created,
+                ContextLength = localModel.ContextLength,
+                MaxCompletionTokens = localModel.MaxCompletionTokens
             });
         }
 
@@ -134,15 +138,22 @@ public sealed class ModelCatalog(string localHostname)
             if (!remote.IsOnline)
                 continue;
 
+            Dictionary<string, RemoteModelMetadata> remoteMetaById = BuildRemoteMetadataLookup(remote);
+
             foreach (string modelId in remote.ModelIds)
             {
+                remoteMetaById.TryGetValue(modelId, out RemoteModelMetadata? meta);
                 AddSource(allProviders, modelId, new NodeModelSource
                 {
                     ModelId = modelId,
+                    Name = meta?.Name,
+                    Description = meta?.Description,
                     Hostname = remote.Hostname,
                     IsLocal = false,
                     RemoteNodeBaseUrl = remote.TargetBaseUrl,
-                    Created = 0
+                    Created = meta?.Created ?? 0,
+                    ContextLength = meta?.ContextLength,
+                    MaxCompletionTokens = meta?.MaxCompletionTokens
                 });
             }
         }
@@ -187,11 +198,15 @@ public sealed class ModelCatalog(string localHostname)
                     {
                         ExposedId = $"{model.Id}@{_localNode.Hostname}",
                         UpstreamModelId = model.Id,
+                        Name = model.Name,
+                        Description = model.Description,
                         Hostname = _localNode.Hostname,
                         IsLocal = true,
                         BackendBaseUrl = model.BackendBaseUrl,
                         BackendApiKey = model.ApiKey,
-                        Created = model.Created
+                        Created = model.Created,
+                        ContextLength = model.ContextLength,
+                        MaxCompletionTokens = model.MaxCompletionTokens
                     };
                 }
             }
@@ -202,17 +217,25 @@ public sealed class ModelCatalog(string localHostname)
             if (!remote.IsOnline || !string.Equals(remote.Hostname, targetHostname, StringComparison.OrdinalIgnoreCase))
                 continue;
 
+            Dictionary<string, RemoteModelMetadata> remoteMetaById = BuildRemoteMetadataLookup(remote);
+
             foreach (string modelId in remote.ModelIds)
             {
                 if (string.Equals(modelId, rawModelId, StringComparison.OrdinalIgnoreCase))
                 {
+                    remoteMetaById.TryGetValue(modelId, out RemoteModelMetadata? meta);
                     return new AggregatedModelEntry
                     {
                         ExposedId = $"{modelId}@{remote.Hostname}",
                         UpstreamModelId = modelId,
+                        Name = meta?.Name,
+                        Description = meta?.Description,
                         Hostname = remote.Hostname,
                         IsLocal = false,
-                        RemoteNodeBaseUrl = remote.TargetBaseUrl
+                        RemoteNodeBaseUrl = remote.TargetBaseUrl,
+                        Created = meta?.Created ?? 0,
+                        ContextLength = meta?.ContextLength,
+                        MaxCompletionTokens = meta?.MaxCompletionTokens
                     };
                 }
             }
@@ -247,13 +270,29 @@ public sealed class ModelCatalog(string localHostname)
         {
             ExposedId = exposedId,
             UpstreamModelId = source.ModelId,
+            Name = source.Name,
+            Description = source.Description,
             Hostname = source.Hostname,
             IsLocal = source.IsLocal,
             BackendBaseUrl = source.BackendBaseUrl,
             BackendApiKey = source.BackendApiKey,
             RemoteNodeBaseUrl = source.RemoteNodeBaseUrl,
-            Created = source.Created
+            Created = source.Created,
+            ContextLength = source.ContextLength,
+            MaxCompletionTokens = source.MaxCompletionTokens
         };
+    }
+
+    private static Dictionary<string, RemoteModelMetadata> BuildRemoteMetadataLookup(NodeStatus remote)
+    {
+        var lookup = new Dictionary<string, RemoteModelMetadata>(StringComparer.OrdinalIgnoreCase);
+        foreach (RemoteModelMetadata meta in remote.RemoteModels)
+        {
+            if (!string.IsNullOrWhiteSpace(meta.Id) && !lookup.ContainsKey(meta.Id))
+                lookup[meta.Id] = meta;
+        }
+
+        return lookup;
     }
 
     private static NodeStatus CloneNode(NodeStatus node)
@@ -270,10 +309,23 @@ public sealed class ModelCatalog(string localHostname)
             LocalModels = node.LocalModels.Select(m => new BackendModel
             {
                 Id = m.Id,
+                Name = m.Name,
+                Description = m.Description,
                 BackendName = m.BackendName,
                 BackendBaseUrl = m.BackendBaseUrl,
                 ApiKey = m.ApiKey,
-                Created = m.Created
+                Created = m.Created,
+                ContextLength = m.ContextLength,
+                MaxCompletionTokens = m.MaxCompletionTokens
+            }).ToList(),
+            RemoteModels = node.RemoteModels.Select(m => new RemoteModelMetadata
+            {
+                Id = m.Id,
+                Name = m.Name,
+                Description = m.Description,
+                Created = m.Created,
+                ContextLength = m.ContextLength,
+                MaxCompletionTokens = m.MaxCompletionTokens
             }).ToList(),
             ModelIds = new List<string>(node.ModelIds),
             LastUpdated = node.LastUpdated
@@ -283,11 +335,15 @@ public sealed class ModelCatalog(string localHostname)
     private sealed class NodeModelSource
     {
         public string ModelId { get; set; } = string.Empty;
+        public string? Name { get; set; }
+        public string? Description { get; set; }
         public string Hostname { get; set; } = string.Empty;
         public bool IsLocal { get; set; }
         public string BackendBaseUrl { get; set; } = string.Empty;
         public string? BackendApiKey { get; set; }
         public string RemoteNodeBaseUrl { get; set; } = string.Empty;
         public long Created { get; set; }
+        public int? ContextLength { get; set; }
+        public int? MaxCompletionTokens { get; set; }
     }
 }

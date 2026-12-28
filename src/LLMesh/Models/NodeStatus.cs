@@ -10,6 +10,7 @@ public sealed class NodeStatus
     public string TargetBaseUrl { get; set; } = string.Empty;
     public List<string> OnlineBackends { get; set; } = new List<string>();
     public List<BackendModel> LocalModels { get; set; } = new List<BackendModel>();
+    public List<RemoteModelMetadata> RemoteModels { get; set; } = new List<RemoteModelMetadata>();
     public List<string> ModelIds { get; set; } = new List<string>();
     public DateTimeOffset LastUpdated { get; set; } = DateTimeOffset.UtcNow;
 }

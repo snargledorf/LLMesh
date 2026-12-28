@@ -13,8 +13,36 @@ public sealed class InboundNodeStatusDto
     [JsonPropertyName("models")]
     public List<string> Models { get; set; } = new List<string>();
 
+    [JsonPropertyName("modelDetails")]
+    public List<NodeModelMetadataDto> ModelDetails { get; set; } = new List<NodeModelMetadataDto>();
+
     [JsonPropertyName("updatedAt")]
     public DateTimeOffset UpdatedAt { get; set; }
+}
+
+public sealed class NodeModelMetadataDto
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Name { get; set; }
+
+    [JsonPropertyName("description")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Description { get; set; }
+
+    [JsonPropertyName("created")]
+    public long Created { get; set; }
+
+    [JsonPropertyName("context_length")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ContextLength { get; set; }
+
+    [JsonPropertyName("max_completion_tokens")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MaxCompletionTokens { get; set; }
 }
 
 public sealed class MeshOverviewDto
@@ -69,4 +97,8 @@ public sealed class MeshModelSummaryDto
 
     [JsonPropertyName("isLocal")]
     public bool IsLocal { get; set; }
+
+    [JsonPropertyName("context_length")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ContextLength { get; set; }
 }

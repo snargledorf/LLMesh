@@ -1,13 +1,18 @@
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using LLMesh.Config;
 using LLMesh.Models;
-using LLMesh.Models.Dtos;
 
 namespace LLMesh.Discovery;
 
 public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBackendPoller> logger)
 {
+    private readonly ConcurrentDictionary<string, int?> _staticContextCache =
+        new ConcurrentDictionary<string, int?>(StringComparer.OrdinalIgnoreCase);
+
     public async Task<(List<string> OnlineBackends, List<BackendModel> Models)> PollAsync(
         IReadOnlyList<BackendConfig> backends,
         CancellationToken cancellationToken)
@@ -67,29 +72,12 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
             }
 
             await using Stream stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token);
-            OpenAiModelsResponseDto? dto = await JsonSerializer.DeserializeAsync<OpenAiModelsResponseDto>(
-                stream,
-                cancellationToken: timeoutCts.Token);
+            using JsonDocument document = await JsonDocument.ParseAsync(stream, cancellationToken: timeoutCts.Token);
 
-            var models = new List<BackendModel>();
-            if (dto?.Data != null)
-            {
-                foreach (OpenAiModelDto modelDto in dto.Data)
-                {
-                    if (string.IsNullOrWhiteSpace(modelDto.Id))
-                        continue;
+            List<ParsedModelEntry> parsedModels = ParseModelsPayload(document.RootElement, backend, baseUrl);
+            await EnrichContextLengthsAsync(parsedModels, backend, baseUrl, cancellationToken);
 
-                    models.Add(new BackendModel
-                    {
-                        Id = modelDto.Id,
-                        BackendName = backend.Name,
-                        BackendBaseUrl = baseUrl,
-                        ApiKey = backend.ApiKey,
-                        Created = modelDto.Created
-                    });
-                }
-            }
-
+            List<BackendModel> models = parsedModels.Select(p => p.Model).ToList();
             return (true, backend.Name, models);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -101,5 +89,493 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
             logger.LogDebug(ex, "Local backend {Name} at {Url} is unreachable.", backend.Name, modelsUrl);
             return (false, backend.Name, new List<BackendModel>());
         }
+    }
+
+    private static List<ParsedModelEntry> ParseModelsPayload(
+        JsonElement root,
+        BackendConfig backend,
+        string baseUrl)
+    {
+        var entries = new List<ParsedModelEntry>();
+        if (root.ValueKind != JsonValueKind.Object)
+            return entries;
+
+        JsonElement listElement = default;
+        bool foundList = root.TryGetProperty("data", out listElement) && listElement.ValueKind == JsonValueKind.Array;
+        if (!foundList)
+            foundList = root.TryGetProperty("models", out listElement) && listElement.ValueKind == JsonValueKind.Array;
+
+        if (!foundList)
+            return entries;
+
+        foreach (JsonElement item in listElement.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+                continue;
+
+            string? id = TryReadNonEmptyString(item, "id");
+            if (string.IsNullOrWhiteSpace(id))
+                continue;
+
+            long created = 0;
+            if (item.TryGetProperty("created", out JsonElement createdProp) &&
+                createdProp.ValueKind == JsonValueKind.Number &&
+                createdProp.TryGetInt64(out long parsedCreated))
+                created = parsedCreated;
+
+            string? name = TryReadNonEmptyString(item, "name");
+            string? description = TryReadNonEmptyString(item, "description");
+            string? ownedBy = TryReadNonEmptyString(item, "owned_by");
+            (int? contextLength, bool onlyTrainContext) = ExtractContextLength(item);
+            int? maxCompletionTokens = ExtractMaxCompletionTokens(item);
+
+            entries.Add(new ParsedModelEntry
+            {
+                Model = new BackendModel
+                {
+                    Id = id,
+                    Name = name,
+                    Description = description,
+                    BackendName = backend.Name,
+                    BackendBaseUrl = baseUrl,
+                    ApiKey = backend.ApiKey,
+                    Created = created,
+                    ContextLength = contextLength,
+                    MaxCompletionTokens = maxCompletionTokens
+                },
+                OwnedBy = ownedBy,
+                OnlyTrainContext = onlyTrainContext
+            });
+        }
+
+        return entries;
+    }
+
+    private async Task EnrichContextLengthsAsync(
+        List<ParsedModelEntry> parsedModels,
+        BackendConfig backend,
+        string baseUrl,
+        CancellationToken cancellationToken)
+    {
+        if (parsedModels.Count == 0 || !TryGetNativeRootUrl(baseUrl, out string rootUrl))
+            return;
+
+        bool needsEnrichment = parsedModels.Any(p => !p.Model.ContextLength.HasValue || p.OnlyTrainContext);
+        if (!needsEnrichment)
+            return;
+
+        if (parsedModels.Any(p => !p.Model.ContextLength.HasValue))
+            await TryEnrichFromLmStudioAsync(parsedModels, rootUrl, backend.ApiKey, cancellationToken);
+
+        bool looksLikeLlamaCpp =
+            parsedModels.Any(p => string.Equals(p.OwnedBy, "llamacpp", StringComparison.OrdinalIgnoreCase)) ||
+            parsedModels.Any(p => p.OnlyTrainContext) ||
+            backend.Name.Contains("llama.cpp", StringComparison.OrdinalIgnoreCase) ||
+            backend.Name.Contains("llama-server", StringComparison.OrdinalIgnoreCase);
+
+        if (looksLikeLlamaCpp && parsedModels.Any(p => !p.Model.ContextLength.HasValue || p.OnlyTrainContext))
+            await TryEnrichFromLlamaCppPropsAsync(parsedModels, rootUrl, backend.ApiKey, cancellationToken);
+
+        if (parsedModels.Any(p => !p.Model.ContextLength.HasValue))
+        {
+            bool ollamaConfirmed = await TryEnrichFromOllamaPsAsync(parsedModels, rootUrl, backend.ApiKey, cancellationToken);
+            bool looksLikeOllama =
+                ollamaConfirmed ||
+                parsedModels.Any(p => string.Equals(p.OwnedBy, "library", StringComparison.OrdinalIgnoreCase)) ||
+                backend.Name.Contains("ollama", StringComparison.OrdinalIgnoreCase);
+
+            if (looksLikeOllama && parsedModels.Any(p => !p.Model.ContextLength.HasValue))
+                await TryEnrichFromOllamaShowAsync(parsedModels, rootUrl, backend.ApiKey, cancellationToken);
+        }
+    }
+
+    private async Task TryEnrichFromLmStudioAsync(
+        List<ParsedModelEntry> parsedModels,
+        string rootUrl,
+        string? apiKey,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using JsonDocument? doc = await GetJsonAsync($"{rootUrl}/api/v0/models", apiKey, cancellationToken);
+            if (doc == null || !doc.RootElement.TryGetProperty("data", out JsonElement dataElement) || dataElement.ValueKind != JsonValueKind.Array)
+                return;
+
+            var contextById = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (JsonElement item in dataElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                    continue;
+
+                string? id = TryReadNonEmptyString(item, "id");
+                if (string.IsNullOrWhiteSpace(id))
+                    continue;
+
+                int? ctx = TryReadPositiveIntProperty(item, "loaded_context_length")
+                    ?? TryReadPositiveIntProperty(item, "max_context_length");
+
+                if (ctx.HasValue)
+                    contextById[id] = ctx.Value;
+            }
+
+            foreach (ParsedModelEntry entry in parsedModels)
+            {
+                if (!entry.Model.ContextLength.HasValue && contextById.TryGetValue(entry.Model.Id, out int ctx))
+                {
+                    entry.Model.ContextLength = ctx;
+                    entry.OnlyTrainContext = false;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "LM Studio native metadata probe failed at {RootUrl}.", rootUrl);
+        }
+    }
+
+    private async Task TryEnrichFromLlamaCppPropsAsync(
+        List<ParsedModelEntry> parsedModels,
+        string rootUrl,
+        string? apiKey,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using JsonDocument? doc = await GetJsonAsync($"{rootUrl}/props", apiKey, cancellationToken);
+            if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object)
+                return;
+
+            if (!doc.RootElement.TryGetProperty("default_generation_settings", out JsonElement settings) ||
+                settings.ValueKind != JsonValueKind.Object)
+                return;
+
+            int? activeCtx = TryReadPositiveIntProperty(settings, "n_ctx");
+            if (!activeCtx.HasValue)
+                return;
+
+            foreach (ParsedModelEntry entry in parsedModels)
+            {
+                if (!entry.Model.ContextLength.HasValue || entry.OnlyTrainContext)
+                {
+                    entry.Model.ContextLength = activeCtx.Value;
+                    entry.OnlyTrainContext = false;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "llama.cpp /props probe failed at {RootUrl}.", rootUrl);
+        }
+    }
+
+    private async Task<bool> TryEnrichFromOllamaPsAsync(
+        List<ParsedModelEntry> parsedModels,
+        string rootUrl,
+        string? apiKey,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using JsonDocument? doc = await GetJsonAsync($"{rootUrl}/api/ps", apiKey, cancellationToken);
+            if (doc == null || !doc.RootElement.TryGetProperty("models", out JsonElement modelsElement) || modelsElement.ValueKind != JsonValueKind.Array)
+                return false;
+
+            var contextById = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (JsonElement item in modelsElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                    continue;
+
+                int? ctx = TryReadPositiveIntProperty(item, "context_length");
+                if (!ctx.HasValue)
+                    continue;
+
+                string? name = TryReadNonEmptyString(item, "name");
+                string? model = TryReadNonEmptyString(item, "model");
+                if (!string.IsNullOrWhiteSpace(name))
+                    contextById[name] = ctx.Value;
+                if (!string.IsNullOrWhiteSpace(model))
+                    contextById[model] = ctx.Value;
+            }
+
+            foreach (ParsedModelEntry entry in parsedModels)
+            {
+                if (!entry.Model.ContextLength.HasValue && contextById.TryGetValue(entry.Model.Id, out int ctx))
+                {
+                    entry.Model.ContextLength = ctx;
+                    entry.OnlyTrainContext = false;
+                }
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Ollama /api/ps probe failed at {RootUrl}.", rootUrl);
+            return false;
+        }
+    }
+
+    private async Task TryEnrichFromOllamaShowAsync(
+        List<ParsedModelEntry> parsedModels,
+        string rootUrl,
+        string? apiKey,
+        CancellationToken cancellationToken)
+    {
+        List<ParsedModelEntry> targets = parsedModels
+            .Where(p => !p.Model.ContextLength.HasValue)
+            .ToList();
+
+        if (targets.Count == 0)
+            return;
+
+        using var throttle = new SemaphoreSlim(4, 4);
+        var tasks = new List<Task>(targets.Count);
+
+        foreach (ParsedModelEntry entry in targets)
+        {
+            tasks.Add(Task.Run(async () =>
+            {
+                await throttle.WaitAsync(cancellationToken);
+                try
+                {
+                    string cacheKey = $"{rootUrl}|{entry.Model.Id}";
+                    if (_staticContextCache.TryGetValue(cacheKey, out int? cachedCtx))
+                    {
+                        if (cachedCtx.HasValue)
+                            entry.Model.ContextLength = cachedCtx.Value;
+
+                        return;
+                    }
+
+                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
+
+                    using var request = new HttpRequestMessage(HttpMethod.Post, $"{rootUrl}/api/show");
+                    if (!string.IsNullOrWhiteSpace(apiKey))
+                        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+
+                    string payload = JsonSerializer.Serialize(new { model = entry.Model.Id });
+                    request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+                    using HttpResponseMessage response = await httpClient.SendAsync(request, timeoutCts.Token);
+                    if (!response.IsSuccessStatusCode)
+                        return;
+
+                    await using Stream stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token);
+                    using JsonDocument doc = await JsonDocument.ParseAsync(stream, cancellationToken: timeoutCts.Token);
+                    int? parsedCtx = ParseOllamaShowContextLength(doc.RootElement);
+                    _staticContextCache[cacheKey] = parsedCtx;
+
+                    if (parsedCtx.HasValue)
+                    {
+                        entry.Model.ContextLength = parsedCtx.Value;
+                        entry.OnlyTrainContext = false;
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(ex, "Ollama /api/show probe failed for {Model} at {RootUrl}.", entry.Model.Id, rootUrl);
+                }
+                finally
+                {
+                    throttle.Release();
+                }
+            }, cancellationToken));
+        }
+
+        await Task.WhenAll(tasks);
+    }
+
+    private async Task<JsonDocument?> GetJsonAsync(string url, string? apiKey, CancellationToken cancellationToken)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        if (!string.IsNullOrWhiteSpace(apiKey))
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+
+        using HttpResponseMessage response = await httpClient.SendAsync(request, timeoutCts.Token);
+        if (!response.IsSuccessStatusCode)
+            return null;
+
+        await using Stream stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token);
+        return await JsonDocument.ParseAsync(stream, cancellationToken: timeoutCts.Token);
+    }
+
+    private static (int? ContextLength, bool OnlyTrainContext) ExtractContextLength(JsonElement item)
+    {
+        int? loadedCtx = TryReadPositiveIntProperty(item, "loaded_context_length");
+        if (loadedCtx.HasValue)
+            return (loadedCtx.Value, false);
+
+        int? contextLength = TryReadPositiveIntProperty(item, "context_length");
+        if (contextLength.HasValue)
+            return (contextLength.Value, false);
+
+        if (item.TryGetProperty("top_provider", out JsonElement topProvider) &&
+            topProvider.ValueKind == JsonValueKind.Object)
+        {
+            int? providerCtx = TryReadPositiveIntProperty(topProvider, "context_length");
+            if (providerCtx.HasValue)
+                return (providerCtx.Value, false);
+        }
+
+        int? maxModelLen = TryReadPositiveIntProperty(item, "max_model_len");
+        if (maxModelLen.HasValue)
+            return (maxModelLen.Value, false);
+
+        int? maxContextLength = TryReadPositiveIntProperty(item, "max_context_length");
+        if (maxContextLength.HasValue)
+            return (maxContextLength.Value, false);
+
+        int? contextWindow = TryReadPositiveIntProperty(item, "context_window");
+        if (contextWindow.HasValue)
+            return (contextWindow.Value, false);
+
+        int? nCtx = TryReadPositiveIntProperty(item, "n_ctx");
+        if (nCtx.HasValue)
+            return (nCtx.Value, false);
+
+        if (item.TryGetProperty("meta", out JsonElement meta) && meta.ValueKind == JsonValueKind.Object)
+        {
+            int? metaCtx = TryReadPositiveIntProperty(meta, "n_ctx");
+            if (metaCtx.HasValue)
+                return (metaCtx.Value, false);
+
+            int? metaTrainCtx = TryReadPositiveIntProperty(meta, "n_ctx_train");
+            if (metaTrainCtx.HasValue)
+                return (metaTrainCtx.Value, true);
+        }
+
+        return (null, false);
+    }
+
+    private static int? ExtractMaxCompletionTokens(JsonElement item)
+    {
+        int? direct = TryReadPositiveIntProperty(item, "max_completion_tokens");
+        if (direct.HasValue)
+            return direct.Value;
+
+        if (item.TryGetProperty("top_provider", out JsonElement topProvider) &&
+            topProvider.ValueKind == JsonValueKind.Object)
+            return TryReadPositiveIntProperty(topProvider, "max_completion_tokens");
+
+        return null;
+    }
+
+    private static int? ParseOllamaShowContextLength(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
+
+        if (root.TryGetProperty("parameters", out JsonElement parametersElement) &&
+            parametersElement.ValueKind == JsonValueKind.String)
+        {
+            string? parameters = parametersElement.GetString();
+            if (!string.IsNullOrWhiteSpace(parameters))
+            {
+                foreach (string rawLine in parameters.Split('\n'))
+                {
+                    string line = rawLine.Trim();
+                    string[] parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length >= 2 &&
+                        string.Equals(parts[0], "num_ctx", StringComparison.OrdinalIgnoreCase) &&
+                        int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int numCtx) &&
+                        numCtx > 0)
+                        return numCtx;
+                }
+            }
+        }
+
+        if (root.TryGetProperty("model_info", out JsonElement modelInfo) &&
+            modelInfo.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty property in modelInfo.EnumerateObject())
+            {
+                bool isContextKey =
+                    string.Equals(property.Name, "context_length", StringComparison.OrdinalIgnoreCase) ||
+                    property.Name.EndsWith(".context_length", StringComparison.OrdinalIgnoreCase);
+
+                if (isContextKey && TryReadPositiveInt(property.Value, out int infoCtx))
+                    return infoCtx;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryGetNativeRootUrl(string baseUrl, out string rootUrl)
+    {
+        rootUrl = string.Empty;
+        if (!baseUrl.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (baseUrl.EndsWith("/api/v1", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        rootUrl = baseUrl[..^3].TrimEnd('/');
+        return !string.IsNullOrWhiteSpace(rootUrl);
+    }
+
+    private static string? TryReadNonEmptyString(JsonElement obj, string propertyName)
+    {
+        if (obj.TryGetProperty(propertyName, out JsonElement prop) && prop.ValueKind == JsonValueKind.String)
+        {
+            string? value = prop.GetString();
+            if (!string.IsNullOrWhiteSpace(value))
+                return value;
+        }
+
+        return null;
+    }
+
+    private static int? TryReadPositiveIntProperty(JsonElement obj, string propertyName)
+    {
+        if (obj.TryGetProperty(propertyName, out JsonElement prop) && TryReadPositiveInt(prop, out int value))
+            return value;
+
+        return null;
+    }
+
+    private static bool TryReadPositiveInt(JsonElement element, out int value)
+    {
+        value = 0;
+        if (element.ValueKind == JsonValueKind.Number)
+            return element.TryGetInt32(out value) && value > 0;
+
+        if (element.ValueKind == JsonValueKind.String)
+        {
+            string? text = element.GetString();
+            return !string.IsNullOrWhiteSpace(text) &&
+                int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value) &&
+                value > 0;
+        }
+
+        return false;
+    }
+
+    private sealed class ParsedModelEntry
+    {
+        public BackendModel Model { get; set; } = new BackendModel();
+        public string? OwnedBy { get; set; }
+        public bool OnlyTrainContext { get; set; }
     }
 }
