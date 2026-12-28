@@ -195,7 +195,7 @@ Default location: `%APPDATA%\llmesh\config.json` (override with `--config <path>
 | `meshTag` | `null` | Optional Tailscale ACL tag filter (e.g., `tag:llmesh`). If `null`, discovers online peers on the same Tailscale account. |
 | `sidecarPath` | `null` | Optional explicit path to `tsnet-proxy.exe`. |
 | `stateDir` | `null` | Optional explicit directory for persistent `tsnet` state. |
-| `backends` | LM Studio, Ollama, `llama.cpp` | List of local OpenAI-compatible servers (`name`, `baseUrl`, `enabled`, optional `apiKey`). |
+| `backends` | LM Studio, Ollama, `llama.cpp`, Strata | List of local OpenAI-compatible servers (`name`, `baseUrl`, `enabled`, optional `type`, optional `apiKey`). |
 
 <details>
 <summary>Sample <code>config.json</code> (see <a href="config.sample.json">config.sample.json</a>)</summary>
@@ -224,6 +224,12 @@ Default location: `%APPDATA%\llmesh\config.json` (override with `--config <path>
     {
       "name": "llama.cpp",
       "baseUrl": "http://127.0.0.1:8080/v1",
+      "enabled": true
+    },
+    {
+      "name": "Strata",
+      "baseUrl": "http://127.0.0.1:47831/v1",
+      "type": "strata",
       "enabled": true
     }
   ]

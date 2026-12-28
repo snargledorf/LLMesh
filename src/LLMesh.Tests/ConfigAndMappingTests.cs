@@ -78,10 +78,11 @@ public sealed class ConfigAndMappingTests
             Assert.Equal(11435, loaded.GatewayPort);
             Assert.Equal(11436, loaded.MeshPort);
             Assert.Equal(11437, loaded.ControlPort);
-            Assert.Equal(3, loaded.Backends.Count);
+            Assert.Equal(4, loaded.Backends.Count);
             Assert.Contains(loaded.Backends, b => b.Name == "LM Studio" && b.BaseUrl == "http://127.0.0.1:1234/v1");
             Assert.Contains(loaded.Backends, b => b.Name == "Ollama" && b.BaseUrl == "http://127.0.0.1:11434/v1");
             Assert.Contains(loaded.Backends, b => b.Name == "llama.cpp" && b.BaseUrl == "http://127.0.0.1:8080/v1");
+            Assert.Contains(loaded.Backends, b => b.Name == "Strata" && b.BaseUrl == "http://127.0.0.1:47831/v1" && b.Type == "strata" && b.Enabled);
         }
         finally
         {

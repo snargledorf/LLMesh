@@ -144,6 +144,13 @@ public static class ConfigStore
                     Name = "llama.cpp",
                     BaseUrl = "http://127.0.0.1:8080/v1",
                     Enabled = true
+                },
+                new BackendConfig
+                {
+                    Name = "Strata",
+                    BaseUrl = "http://127.0.0.1:47831/v1",
+                    Type = "strata",
+                    Enabled = true
                 }
             }
         };
