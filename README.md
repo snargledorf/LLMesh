@@ -24,6 +24,12 @@ LLMesh uses a two-part sidecar architecture:
 - **Go 1.23+** to compile the `tsnet-proxy.exe` sidecar (one-time build).
 - A **Tailscale account** (free personal plan works).
 
+On Windows, you can install **.NET 11 SDK** and **Go** automatically with `winget`:
+
+```powershell
+.\scripts\setup-dev-env.ps1
+```
+
 ## Build Instructions (Windows)
 
 ### 1. Build the Go `tsnet` sidecar
