@@ -13,3 +13,6 @@ src/tsnet-proxy/tsnet-proxy
 
 # Local runtime state
 tsnet-state/
+
+# Published artifacts
+artifacts/

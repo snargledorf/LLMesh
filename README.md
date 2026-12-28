@@ -32,7 +32,26 @@ On Windows, you can install **.NET 11 SDK** and **Go** automatically with `winge
 
 ## Build Instructions (Windows)
 
-### 1. Build the Go `tsnet` sidecar
+### One-command full build
+
+Run the root build script to verify the environment, install missing `.NET 11 SDK` / `Go` dependencies via `winget`, compile `tsnet-proxy.exe`, restore/build the `.NET 11` solution, and run the tests:
+
+```powershell
+.\build.ps1
+```
+
+Common options:
+
+```powershell
+.\build.ps1 -Publish                                         # Also publish to artifacts\publish\win-x64
+.\build.ps1 -Configuration Debug -SkipTests                  # Fast debug build without tests
+.\build.ps1 -NoInstallDeps                                   # Fail instead of auto-installing missing tools
+.\build.ps1 -NuGetSource "https://api.nuget.org/v3/index.json" # Use a specific NuGet feed
+```
+
+### Manual step-by-step build
+
+#### 1. Build the Go `tsnet` sidecar
 
 ```powershell
 .\src\tsnet-proxy\build-sidecar.ps1
@@ -42,7 +61,7 @@ This runs `go mod tidy` and compiles `src\tsnet-proxy\tsnet-proxy.exe` for `wind
 
 *(When `tsnet-proxy.exe` exists at `src\tsnet-proxy\tsnet-proxy.exe`, `dotnet build` automatically copies it beside `LLMesh.exe`.)*
 
-### 2. Build and test the .NET 11 solution
+#### 2. Build and test the .NET 11 solution
 
 ```powershell
 dotnet build src\LLMesh\LLMesh.sln
