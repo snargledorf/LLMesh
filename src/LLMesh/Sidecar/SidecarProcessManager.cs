@@ -142,6 +142,48 @@ public sealed partial class SidecarProcessManager(
         logger.LogInformation("Started tsnet sidecar (PID {Pid}) from {Path}", process.Id, executablePath);
     }
 
+    public async Task<bool> RunOneShotLogoutAsync(string stateDir, CancellationToken cancellationToken)
+    {
+        try
+        {
+            string executablePath = ResolveExecutablePath();
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = executablePath,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+
+            startInfo.ArgumentList.Add("--hostname");
+            startInfo.ArgumentList.Add(config.Hostname);
+            startInfo.ArgumentList.Add("--state-dir");
+            startInfo.ArgumentList.Add(stateDir);
+            startInfo.ArgumentList.Add("--logout");
+
+            using var process = new Process { StartInfo = startInfo };
+            if (!process.Start())
+                return false;
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
+
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
+
+            await process.WaitForExitAsync(timeoutCts.Token);
+            await Task.WhenAll(stdoutTask, stderrTask);
+
+            return process.ExitCode == 0;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "One-shot sidecar logout did not complete.");
+            return false;
+        }
+    }
+
     public async Task<SidecarStatus> WaitForReadyAsync(
         ISidecarClient client,
         bool openBrowser,

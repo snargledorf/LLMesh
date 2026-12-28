@@ -147,6 +147,7 @@ When only one node hosts a model, it is exposed by its raw ID (e.g., `qwen2.5-co
 | `llmesh up` | Launch `tsnet-proxy`, handle login, run discovery, and start the `127.0.0.1:11435/v1` gateway. |
 | `llmesh status` | Print a table of discovered mesh nodes, connection types (`direct` / `relay`), and hosted models. |
 | `llmesh models` | Print the aggregated model catalog across the entire mesh. |
+| `llmesh logout` | Sign out of Tailscale (revoking the node key via the running daemon or clearing saved state; use `--service` for the system service). |
 | `llmesh install` | Install and start LLMesh as a system service (requires Administrator/`sudo`; alias for `llmesh service install`). |
 | `llmesh uninstall` | Stop and remove the system service (requires Administrator/`sudo`; alias for `llmesh service uninstall`). |
 | `llmesh service <cmd>` | Manage the system service: `install`, `uninstall`, `start`, `stop`, `status`. |

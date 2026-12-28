@@ -17,13 +17,20 @@ import (
 )
 
 type fakeInboundClient struct {
-	status *ipnstate.Status
-	who    *apitype.WhoIsResponse
-	whoErr error
+	status       *ipnstate.Status
+	who          *apitype.WhoIsResponse
+	whoErr       error
+	logoutCalled bool
+	logoutErr    error
 }
 
 func (f *fakeInboundClient) Status(context.Context) (*ipnstate.Status, error) {
 	return f.status, nil
+}
+
+func (f *fakeInboundClient) Logout(context.Context) error {
+	f.logoutCalled = true
+	return f.logoutErr
 }
 
 func (f *fakeInboundClient) WhoIs(context.Context, string) (*apitype.WhoIsResponse, error) {
@@ -218,5 +225,44 @@ func TestInboundHandler_EnforcesWhoIsAndReplacesSidecarToken(t *testing.T) {
 	}
 	if capturedToken != "real-inbound-token" {
 		t.Fatalf("expected %q, got %q", "real-inbound-token", capturedToken)
+	}
+}
+
+func TestControlHandler_LogoutRequiresAuthAndCallsLogout(t *testing.T) {
+	var authMu sync.RWMutex
+	lastAuthURL := "https://login.tailscale.com/a/old"
+	fc := &fakeInboundClient{status: newTestStatus()}
+	handler := newControlHandler(fc, http.NotFoundHandler(), 11437, 11436, "", "secret-token", &authMu, &lastAuthURL)
+
+	// Bad Host must return 403.
+	req := httptest.NewRequest(http.MethodPost, "/logout", nil)
+	req.Host = "evil.example:11437"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || fc.logoutCalled {
+		t.Fatalf("expected 403 without calling Logout, got %d (called=%v)", rec.Code, fc.logoutCalled)
+	}
+
+	// Missing token must return 401.
+	req = httptest.NewRequest(http.MethodPost, "/logout", nil)
+	req.Host = "127.0.0.1:11437"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || fc.logoutCalled {
+		t.Fatalf("expected 401 without calling Logout, got %d (called=%v)", rec.Code, fc.logoutCalled)
+	}
+
+	// Valid token returns 200, calls Logout, and clears cached auth URL.
+	req = httptest.NewRequest(http.MethodPost, "/logout", nil)
+	req.Host = "127.0.0.1:11437"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !fc.logoutCalled {
+		t.Fatalf("expected 200 and Logout called, got %d (called=%v)", rec.Code, fc.logoutCalled)
+	}
+	if lastAuthURL != "" {
+		t.Fatalf("expected lastAuthURL to be cleared, got %q", lastAuthURL)
 	}
 }

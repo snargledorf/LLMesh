@@ -46,6 +46,12 @@ public static class LLMeshCommandApp
                 .WithDescription("Show the aggregated model catalog across the entire mesh.")
                 .WithExample("models");
 
+            config.AddCommand<LogoutCommand>("logout")
+                .WithDescription("Sign out of Tailscale and clear saved node state.")
+                .WithExample("logout")
+                .WithExample("logout", "--service")
+                .WithExample("logout", "--local-only");
+
             config.AddCommand<ServiceInstallCommand>("install")
                 .WithDescription("Install LLMesh as a system service (requires Administrator/sudo).")
                 .WithExample("install");

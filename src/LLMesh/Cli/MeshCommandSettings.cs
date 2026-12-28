@@ -64,3 +64,18 @@ public sealed class UpCommandSettings : MeshCommandSettings
     [Description("Write logs to the specified file path.")]
     public string? LogFilePath { get; init; }
 }
+
+public sealed class LogoutCommandSettings : MeshCommandSettings
+{
+    [CommandOption("--state-dir <PATH>")]
+    [Description("Override the persistent tsnet state directory to sign out of.")]
+    public string? StateDir { get; init; }
+
+    [CommandOption("--service")]
+    [Description("Sign out the system service's Tailscale state (%ProgramData%\\LLMesh\\tsnet or /var/lib/llmesh/tsnet).")]
+    public bool Service { get; init; }
+
+    [CommandOption("--local-only")]
+    [Description("Clear local Tailscale state without contacting the Tailscale coordination server.")]
+    public bool LocalOnly { get; init; }
+}

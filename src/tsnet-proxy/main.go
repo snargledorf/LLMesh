@@ -51,6 +51,11 @@ type statusProvider interface {
 	Status(ctx context.Context) (*ipnstate.Status, error)
 }
 
+type controlClient interface {
+	statusProvider
+	Logout(ctx context.Context) error
+}
+
 type inboundClient interface {
 	statusProvider
 	WhoIs(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
@@ -229,6 +234,7 @@ func main() {
 	targetPort := flag.Int("target-port", envIntOrDefault("LLMESH_TARGET_PORT", 11436), "Local port for inbound peer requests")
 	controlPort := flag.Int("control-port", envIntOrDefault("LLMESH_CONTROL_PORT", 11437), "Local port for control API and forward proxy")
 	meshTag := flag.String("mesh-tag", envOrDefault("LLMESH_MESH_TAG", ""), "Optional ACL tag filter for mesh peers (e.g. tag:llmesh)")
+	logoutOnly := flag.Bool("logout", false, "Sign out of Tailscale for the configured state directory and exit")
 	flag.Parse()
 
 	controlToken := strings.TrimSpace(os.Getenv("LLMESH_CONTROL_TOKEN"))
@@ -239,6 +245,15 @@ func main() {
 		os.Exit(1)
 	}
 	_ = os.Chmod(*stateDir, 0o700)
+
+	if *logoutOnly {
+		if err := runOneShotLogout(*hostname, *stateDir); err != nil {
+			fmt.Fprintf(os.Stderr, "tsnet-proxy: logout failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("tsnet-proxy: signed out of Tailscale.")
+		return
+	}
 
 	var authMu sync.RWMutex
 	var lastAuthURL string
@@ -362,8 +377,31 @@ func main() {
 	_ = srv.Close()
 }
 
+func runOneShotLogout(hostname, stateDir string) error {
+	srv := &tsnet.Server{
+		Hostname: hostname,
+		Dir:      stateDir,
+		Logf:     func(string, ...any) {},
+	}
+	defer func() { _ = srv.Close() }()
+
+	if err := srv.Start(); err != nil {
+		return fmt.Errorf("failed to start tsnet: %w", err)
+	}
+
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return fmt.Errorf("failed to get local client: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	return lc.Logout(ctx)
+}
+
 func newControlHandler(
-	lc statusProvider,
+	lc controlClient,
 	outboundProxy http.Handler,
 	controlPort int,
 	targetPort int,
@@ -416,6 +454,24 @@ func newControlHandler(
 				return
 			}
 			handlePeers(w, r, lc, meshTag, authMu, lastAuthURL)
+			return
+		}
+
+		if r.Method == http.MethodPost && r.URL.Path == "/logout" {
+			if controlToken != "" && !isValidBearerToken(r.Header.Get("Authorization"), controlToken) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="LLMesh"`)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if err := lc.Logout(r.Context()); err != nil {
+				http.Error(w, fmt.Sprintf("logout failed: %v", err), http.StatusInternalServerError)
+				return
+			}
+			authMu.Lock()
+			*lastAuthURL = ""
+			authMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "logged_out"})
 			return
 		}
 

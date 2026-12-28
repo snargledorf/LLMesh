@@ -55,7 +55,8 @@ public sealed class LLMeshWorkerService(
         await using WebApplication gatewayApp = LLMeshHostBuilder.BuildGatewayApp(
             config.GatewayPort,
             catalog,
-            proxyService);
+            proxyService,
+            sidecarClient: sidecarClient);
         await using WebApplication inboundApp = LLMeshHostBuilder.BuildInboundMeshApp(
             config.MeshPort,
             catalog,

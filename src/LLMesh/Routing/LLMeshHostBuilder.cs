@@ -4,6 +4,7 @@ using System.Text;
 using LLMesh.Discovery;
 using LLMesh.Models;
 using LLMesh.Models.Dtos;
+using LLMesh.Sidecar;
 using Microsoft.Extensions.Primitives;
 
 namespace LLMesh.Routing;
@@ -11,6 +12,7 @@ namespace LLMesh.Routing;
 public static class LLMeshHostBuilder
 {
     public const string SidecarTokenHeader = "X-LLMesh-Sidecar-Token";
+    public const string ActionHeader = "X-LLMesh-Action";
 
     public static HttpClient CreateDirectHttpClient()
     {
@@ -53,7 +55,8 @@ public static class LLMeshHostBuilder
         int port,
         ModelCatalog catalog,
         StreamingProxyService proxyService,
-        LogLevel minimumLogLevel = LogLevel.Information)
+        LogLevel minimumLogLevel = LogLevel.Information,
+        ISidecarClient? sidecarClient = null)
     {
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -81,6 +84,41 @@ public static class LLMeshHostBuilder
             IReadOnlyList<AggregatedModelEntry> models = catalog.GetAggregatedModels();
             MeshOverviewDto overview = DtoMappers.ToMeshOverviewDto(localNode, remoteNodes, models);
             return Results.Ok(overview);
+        });
+
+        app.MapPost("/_llmesh/logout", async (HttpContext context, CancellationToken ct) =>
+        {
+            string? action = context.Request.Headers.TryGetValue(ActionHeader, out StringValues actionValues)
+                ? actionValues.FirstOrDefault()
+                : null;
+
+            if (!string.Equals(action, "logout", StringComparison.Ordinal))
+            {
+                await StreamingProxyService.WriteOpenAiErrorAsync(
+                    context,
+                    StatusCodes.Status403Forbidden,
+                    "Forbidden: missing required X-LLMesh-Action header.",
+                    "invalid_request_error",
+                    "forbidden_action",
+                    ct);
+                return;
+            }
+
+            if (sidecarClient == null)
+            {
+                await StreamingProxyService.WriteOpenAiErrorAsync(
+                    context,
+                    StatusCodes.Status503ServiceUnavailable,
+                    "Tailscale sidecar client is not available.",
+                    "server_error",
+                    "sidecar_unavailable",
+                    ct);
+                return;
+            }
+
+            await sidecarClient.LogoutAsync(ct);
+            catalog.UpdateRemoteNodes(Array.Empty<NodeStatus>());
+            await Results.Ok(new { status = "logged_out" }).ExecuteAsync(context);
         });
 
         app.MapGet("/v1/models", () =>

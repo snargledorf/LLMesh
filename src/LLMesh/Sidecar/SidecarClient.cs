@@ -8,6 +8,7 @@ namespace LLMesh.Sidecar;
 public sealed class SidecarClient(HttpClient httpClient, int controlPort, string? controlToken = null) : ISidecarClient
 {
     private readonly string _peersUrl = $"http://127.0.0.1:{controlPort}/peers";
+    private readonly string _logoutUrl = $"http://127.0.0.1:{controlPort}/logout";
 
     public async Task<SidecarStatus> GetStatusAsync(CancellationToken cancellationToken)
     {
@@ -30,5 +31,18 @@ public sealed class SidecarClient(HttpClient httpClient, int controlPort, string
             return new SidecarStatus();
 
         return DtoMappers.ToDomain(dto);
+    }
+
+    public async Task LogoutAsync(CancellationToken cancellationToken)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, _logoutUrl);
+        if (!string.IsNullOrEmpty(controlToken))
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", controlToken);
+
+        using HttpResponseMessage response = await httpClient.SendAsync(request, timeoutCts.Token);
+        response.EnsureSuccessStatusCode();
     }
 }
