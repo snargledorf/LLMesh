@@ -9,6 +9,7 @@ public static class LocalBackendRegistry
         return new List<IBackendMetadataEnricher>
         {
             new LmStudioMetadataEnricher(httpClient, loggerFactory.CreateLogger<LmStudioMetadataEnricher>()),
+            new StrataMetadataEnricher(httpClient, loggerFactory.CreateLogger<StrataMetadataEnricher>()),
             new LlamaCppMetadataEnricher(httpClient, loggerFactory.CreateLogger<LlamaCppMetadataEnricher>()),
             new OllamaMetadataEnricher(httpClient, loggerFactory.CreateLogger<OllamaMetadataEnricher>())
         };
@@ -21,6 +22,7 @@ public static class LocalBackendRegistry
         return new List<IBackendMetadataEnricher>
         {
             new LmStudioMetadataEnricher(httpClient, logger),
+            new StrataMetadataEnricher(httpClient, logger),
             new LlamaCppMetadataEnricher(httpClient, logger),
             new OllamaMetadataEnricher(httpClient, logger)
         };
