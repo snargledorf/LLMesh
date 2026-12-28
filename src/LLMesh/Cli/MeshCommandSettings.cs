@@ -51,4 +51,16 @@ public sealed class UpCommandSettings : MeshCommandSettings
     [CommandOption("--no-browser")]
     [Description("Do not automatically open the browser for Tailscale login.")]
     public bool NoBrowser { get; init; }
+
+    [CommandOption("--state-dir <PATH>")]
+    [Description("Override the persistent tsnet state directory.")]
+    public string? StateDir { get; init; }
+
+    [CommandOption("--service")]
+    [Description("Run in non-interactive background service mode (supports Windows SCM).")]
+    public bool RunAsService { get; init; }
+
+    [CommandOption("--log-file <PATH>")]
+    [Description("Write logs to the specified file path.")]
+    public string? LogFilePath { get; init; }
 }

@@ -104,7 +104,7 @@ public sealed partial class SidecarProcessManager(LLMeshConfig config, ILogger<S
     public async Task<SidecarStatus> WaitForReadyAsync(
         ISidecarClient client,
         bool openBrowser,
-        IAnsiConsole console,
+        IAnsiConsole? console,
         CancellationToken cancellationToken)
     {
         bool loginPromptShown = false;
@@ -127,7 +127,10 @@ public sealed partial class SidecarProcessManager(LLMeshConfig config, ILogger<S
                     if (!string.IsNullOrWhiteSpace(authUrl) && !loginPromptShown)
                     {
                         loginPromptShown = true;
-                        PrintLoginBanner(console, authUrl);
+                        if (console != null)
+                            PrintLoginBanner(console, authUrl);
+                        else
+                            logger.LogWarning("Tailscale authentication required. Open this URL in your browser to join the mesh: {AuthUrl}", authUrl);
 
                         if (openBrowser)
                             TryOpenBrowser(authUrl);

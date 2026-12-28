@@ -1,8 +1,5 @@
 using LLMesh.Config;
-using LLMesh.Discovery;
-using LLMesh.Models;
-using LLMesh.Routing;
-using LLMesh.Sidecar;
+using LLMesh.Hosting;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -23,103 +20,65 @@ public sealed class UpCommand(IAnsiConsole console) : AsyncCommand<UpCommandSett
         if (!string.IsNullOrWhiteSpace(settings.MeshTag))
             config.MeshTag = settings.MeshTag;
 
-        using ILoggerFactory loggerFactory = LoggerFactory.Create(logging =>
+        if (!string.IsNullOrWhiteSpace(settings.StateDir))
         {
-            logging.AddSimpleConsole(consoleOptions =>
+            config.StateDir = Path.GetFullPath(settings.StateDir);
+        }
+        else if (string.IsNullOrWhiteSpace(config.StateDir) && !string.IsNullOrWhiteSpace(settings.ConfigPath))
+        {
+            string? configDir = Path.GetDirectoryName(Path.GetFullPath(settings.ConfigPath));
+            if (!string.IsNullOrWhiteSpace(configDir))
+                config.StateDir = Path.Combine(configDir, "tsnet");
+        }
+
+        HostApplicationBuilder builder = Host.CreateApplicationBuilder();
+        builder.Logging.ClearProviders();
+
+        if (!settings.RunAsService)
+        {
+            builder.Logging.AddSimpleConsole(consoleOptions =>
             {
                 consoleOptions.SingleLine = true;
                 consoleOptions.TimestampFormat = "HH:mm:ss ";
             });
-            logging.SetMinimumLevel(LogLevel.Information);
-        });
+        }
 
-        using HttpClient directHttpClient = LLMeshHostBuilder.CreateDirectHttpClient();
-        using HttpClient proxiedHttpClient = LLMeshHostBuilder.CreateProxiedHttpClient(config.ControlPort);
-        var sidecarClient = new SidecarClient(directHttpClient, config.ControlPort);
-        await using var sidecarManager = new SidecarProcessManager(
+        if (!string.IsNullOrWhiteSpace(settings.LogFilePath))
+            builder.Logging.AddProvider(new FileLoggerProvider(settings.LogFilePath));
+
+        builder.Logging.SetMinimumLevel(LogLevel.Information);
+
+        if (OperatingSystem.IsWindows())
+        {
+            builder.Services.AddWindowsService(options =>
+            {
+                options.ServiceName = "LLMesh";
+            });
+        }
+
+        builder.Services.AddHostedService(provider => new LLMeshWorkerService(
             config,
-            loggerFactory.CreateLogger<SidecarProcessManager>());
-
-        var catalog = new ModelCatalog(config.Hostname);
-        var proxyService = new StreamingProxyService(
-            directHttpClient,
-            proxiedHttpClient,
-            loggerFactory.CreateLogger<StreamingProxyService>());
-
-        var localPoller = new LocalBackendPoller(
-            directHttpClient,
-            loggerFactory.CreateLogger<LocalBackendPoller>());
-        var peerClient = new PeerDiscoveryClient(
-            proxiedHttpClient,
-            config.MeshPort,
-            loggerFactory.CreateLogger<PeerDiscoveryClient>());
-        using var discoveryService = new MeshDiscoveryHostedService(
-            config,
-            catalog,
-            localPoller,
-            sidecarClient,
-            peerClient,
-            loggerFactory.CreateLogger<MeshDiscoveryHostedService>());
-
-        await using WebApplication gatewayApp = LLMeshHostBuilder.BuildGatewayApp(
-            config.GatewayPort,
-            catalog,
-            proxyService);
-        await using WebApplication inboundApp = LLMeshHostBuilder.BuildInboundMeshApp(
-            config.MeshPort,
-            catalog,
-            proxyService);
-
-        console.MarkupLine($"Starting LLMesh node [bold cyan]{Markup.Escape(config.Hostname)}[/]...");
+            openBrowser: !settings.NoBrowser && !settings.RunAsService,
+            console: settings.RunAsService ? null : console,
+            loggerFactory: provider.GetRequiredService<ILoggerFactory>(),
+            logger: provider.GetRequiredService<ILogger<LLMeshWorkerService>>()));
 
         try
         {
-            await inboundApp.StartAsync(cancellationToken);
-            await gatewayApp.StartAsync(cancellationToken);
-
-            sidecarManager.Start();
-            console.MarkupLine("Waiting for [cyan]tsnet[/] sidecar to connect to Tailscale...");
-            SidecarStatus sidecarStatus = await sidecarManager.WaitForReadyAsync(
-                sidecarClient,
-                openBrowser: !settings.NoBrowser,
-                console,
-                cancellationToken);
-
-            console.MarkupLine(
-                $"[green]Tailscale connected[/] ([bold]{Markup.Escape(sidecarStatus.SelfHostname)}[/] / {Markup.Escape(sidecarStatus.SelfTailscaleIp)}).");
-            console.MarkupLine($"Local OpenAI gateway : [cyan]http://127.0.0.1:{config.GatewayPort}/v1[/]");
-            console.MarkupLine($"Inbound mesh target  : [cyan]http://127.0.0.1:{config.MeshPort}[/]");
-            console.MarkupLine($"Sidecar control/proxy: [cyan]http://127.0.0.1:{config.ControlPort}[/]");
-            console.MarkupLine("Press [bold]Ctrl+C[/] to stop.");
-
-            await discoveryService.StartAsync(cancellationToken);
-
-            try
-            {
-                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                // Normal shutdown.
-            }
+            using IHost host = builder.Build();
+            await host.RunAsync(cancellationToken);
+            return 0;
         }
         catch (OperationCanceledException)
         {
-            // Cancelled during startup.
+            return 0;
         }
         catch (Exception ex)
         {
-            console.MarkupLine($"[red]LLMesh error:[/] {Markup.Escape(ex.Message)}");
+            if (!settings.RunAsService)
+                console.MarkupLine($"[red]LLMesh error:[/] {Markup.Escape(ex.Message)}");
+
             return 1;
         }
-        finally
-        {
-            using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await discoveryService.StopAsync(shutdownCts.Token);
-            await gatewayApp.StopAsync(shutdownCts.Token);
-            await inboundApp.StopAsync(shutdownCts.Token);
-        }
-
-        return 0;
     }
 }

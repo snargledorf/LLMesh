@@ -106,8 +106,41 @@ dotnet run --project src\LLMesh\LLMesh.csproj -- models
 | `llmesh up` | Launch `tsnet-proxy`, handle login, run discovery, and start the `127.0.0.1:11435/v1` gateway. |
 | `llmesh status` | Print a table of discovered mesh nodes, connection types (`direct` / `relay`), and hosted models. |
 | `llmesh models` | Print the aggregated model catalog across the mesh. |
+| `llmesh install` | Install and start LLMesh as a background service (alias for `llmesh service install`). |
+| `llmesh uninstall` | Stop and remove the background service (alias for `llmesh service uninstall`). |
+| `llmesh service <cmd>` | Manage the service: `install`, `uninstall`, `start`, `stop`, `status`. |
 
-Common options: `--config <path>`, `--hostname <name>`, `--gateway-port <port>`, `--mesh-tag <tag>`, `--no-browser`, `--force`, `-h` / `--help`.
+Common options: `--config <path>`, `--hostname <name>`, `--gateway-port <port>`, `--mesh-tag <tag>`, `--no-browser`, `--force`, `--system`, `--name <name>`, `-h` / `--help`.
+
+## Running as a Background Service
+
+By default, LLMesh installs as a **user-level background service** requiring **no admin privileges** (Windows Task Scheduler at logon, or `systemd --user` on Linux):
+
+```powershell
+# Authenticate Tailscale once interactively (recommended before installing)
+llmesh up
+
+# Install and start the user background service
+llmesh install
+
+# Inspect or control the service
+llmesh service status
+llmesh service stop
+llmesh service start
+
+# Remove the service
+llmesh uninstall
+```
+
+Pass `--system` (in an elevated terminal) to register a **system-wide Windows Service (SCM)** or system `systemd` unit that starts at boot:
+
+```powershell
+llmesh install --system
+llmesh service status --system
+llmesh uninstall --system
+```
+
+Service logs are written to `%APPDATA%\llmesh\llmesh.log` (or beside your custom `--config` file). If Tailscale has not been authenticated yet when the service starts, the login URL is logged there.
 
 ## Using the Local OpenAI-Compatible Gateway
 
