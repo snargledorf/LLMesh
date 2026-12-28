@@ -6,6 +6,8 @@ param(
     [switch]$UseDotNetPreview,
     [switch]$SkipTests,
     [switch]$Publish,
+    [switch]$Installer,
+    [string]$Version = "0.1.0",
     [string]$NuGetSource = ""
 )
 
@@ -191,6 +193,28 @@ try {
         & dotnet publish $appProjectPath -c $Configuration -r win-x64 --self-contained false -o $publishDir
         if ($LASTEXITCODE -ne 0) {
             throw "dotnet publish failed with exit code $LASTEXITCODE."
+        }
+    }
+
+    # 6. Optional Windows Installer
+    if ($Installer) {
+        Write-Stage "Building Windows installer (v$Version)"
+        $installerScript = Join-Path $repoRoot "installer\build-installer.ps1"
+        if (-not (Test-Path $installerScript)) {
+            throw "Installer build script not found at '$installerScript'."
+        }
+
+        $installerParams = @{
+            Version = $Version
+            Configuration = $Configuration
+        }
+        if (-not [string]::IsNullOrWhiteSpace($NuGetSource)) {
+            $installerParams["NuGetSource"] = $NuGetSource
+        }
+
+        & $installerScript @installerParams
+        if ($LASTEXITCODE -ne 0) {
+            throw "Installer build failed with exit code $LASTEXITCODE."
         }
     }
 

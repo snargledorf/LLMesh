@@ -2,6 +2,7 @@ param(
     [switch]$SkipDotNet,
     [switch]$SkipGo,
     [switch]$UseDotNetPreview,
+    [switch]$IncludeInnoSetup,
     [switch]$Upgrade
 )
 
@@ -102,6 +103,22 @@ if (-not $SkipGo) {
 }
 else {
     Write-Host "Skipping Go installation."
+}
+
+if ($IncludeInnoSetup) {
+    $innoFound = (Get-Command iscc -ErrorAction SilentlyContinue) -or
+        (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -or
+        (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"))
+
+    if ($Upgrade) {
+        Install-WingetPackage -Id "JRSoftware.InnoSetup" -DisplayName "Inno Setup 6" -RunUpgrade
+    }
+    elseif ($innoFound) {
+        Write-Host "Inno Setup 6 is already installed. Skipping (pass -Upgrade to update)."
+    }
+    else {
+        Install-WingetPackage -Id "JRSoftware.InnoSetup" -DisplayName "Inno Setup 6"
+    }
 }
 
 Update-SessionPath

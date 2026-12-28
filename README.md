@@ -142,6 +142,36 @@ llmesh uninstall --system
 
 Service logs are written to `%APPDATA%\llmesh\llmesh.log` (or beside your custom `--config` file). If Tailscale has not been authenticated yet when the service starts, the login URL is logged there.
 
+## Windows Installer
+
+Build a distributable Inno Setup GUI installer (`artifacts\installer\LLMesh-Setup-<version>-win-x64.exe`):
+
+```powershell
+# Install Inno Setup 6 once (or pass -InstallInnoSetup below)
+.\scripts\setup-dev-env.ps1 -IncludeInnoSetup
+
+# Build and package the installer
+.\installer\build-installer.ps1 -Version 0.1.0
+
+# Or run the full build + tests + installer pipeline
+.\build.ps1 -Installer -Version 0.1.0
+```
+
+The installer wizard supports:
+- **Per-user install** (no admin required, `%LOCALAPPDATA%\Programs\LLMesh`) or **all-users install** (`Program Files\LLMesh`).
+- Adding `LLMesh` to `PATH` and creating a starter `config.json`.
+- **Optional background service installation** via `llmesh service install`:
+  - **User background service** (Task Scheduler at logon, no admin required).
+  - **System Windows Service** (SCM at boot, shown when installing for all users).
+  - Option to start the service immediately after installation.
+- Cleanly stops existing LLMesh services during upgrades and uninstalls registered services during removal.
+
+### Silent Install Example
+
+```powershell
+.\LLMesh-Setup-0.1.0-win-x64.exe /VERYSILENT /TASKS="addtopath,initconfig,service_user,service_start"
+```
+
 ## Using the Local OpenAI-Compatible Gateway
 
 Point any OpenAI-compatible client, editor, or coding agent to:
