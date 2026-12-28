@@ -1,4 +1,5 @@
 using System.Security.Principal;
+using LLMesh.Config;
 
 namespace LLMesh.Services;
 
@@ -142,13 +143,21 @@ public sealed class WindowsServiceManager(
                 ? "Stopped"
                 : string.IsNullOrWhiteSpace(stateLine) ? "Installed" : stateLine;
 
+        string? commandLine = null;
+        ProcessResult qcResult = await processRunner.RunAsync("sc.exe", new[] { "qc", serviceName }, cancellationToken);
+        if (qcResult.ExitCode == 0)
+            commandLine = ParseField(qcResult.StandardOutput, "BINARY_PATH_NAME");
+
+        int gatewayPort = ServiceCommandLineBuilder.ResolveGatewayPort(commandLine, ConfigStore.GetSystemConfigPath());
+
         return new ServiceRuntimeStatus
         {
             IsInstalled = true,
             IsRunning = isRunning,
             ServiceName = serviceName,
             BackendName = "Windows Service (SCM)",
-            StateDescription = stateDescription
+            StateDescription = stateDescription,
+            GatewayUrl = $"http://127.0.0.1:{gatewayPort}/v1"
         };
     }
 

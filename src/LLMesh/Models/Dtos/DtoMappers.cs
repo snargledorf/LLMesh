@@ -87,7 +87,9 @@ public static class DtoMappers
     public static MeshOverviewDto ToMeshOverviewDto(
         NodeStatus localNode,
         IReadOnlyList<NodeStatus> remoteNodes,
-        IReadOnlyList<AggregatedModelEntry> models)
+        IReadOnlyList<AggregatedModelEntry> models,
+        string? gatewayUrl = null,
+        int gatewayPort = 0)
     {
         var nodeSummaries = new List<MeshNodeSummaryDto>(1 + remoteNodes.Count)
         {
@@ -111,6 +113,8 @@ public static class DtoMappers
 
         return new MeshOverviewDto
         {
+            GatewayUrl = gatewayUrl ?? string.Empty,
+            GatewayPort = gatewayPort,
             Nodes = nodeSummaries,
             Models = modelSummaries
         };

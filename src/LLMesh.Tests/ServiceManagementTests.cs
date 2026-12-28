@@ -1,4 +1,5 @@
 using LLMesh.Cli;
+using LLMesh.Config;
 using LLMesh.Services;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -156,6 +157,78 @@ public sealed class ServiceManagementTests
         Assert.Equal(0, statusExit);
         Assert.Contains("LLMesh", statusOutput);
         Assert.Contains("Running", statusOutput);
+        Assert.Contains("OpenAI API", statusOutput);
+        Assert.Contains("http://127.0.0.1:12435/v1", statusOutput);
+    }
+
+    [Fact]
+    public void ServiceStatusCommand_ShowsDashWhenNotInstalled()
+    {
+        using var writer = new StringWriter();
+        IAnsiConsole console = CreateTestConsole(writer);
+        using var httpClient = new HttpClient();
+        var notInstalledManager = new FakeServiceManager(isInstalled: false, isRunning: false, gatewayUrl: null);
+        CommandApp app = LLMeshCommandApp.Create(console, httpClient, notInstalledManager);
+
+        int statusExit = app.Run(new[] { "service", "status" });
+        string statusOutput = writer.ToString();
+
+        Assert.Equal(0, statusExit);
+        Assert.Contains("OpenAI API", statusOutput);
+        Assert.Contains("Not installed", statusOutput);
+        Assert.DoesNotContain("http://127.0.0.1:", statusOutput);
+    }
+
+    [Fact]
+    public void ResolveGatewayPort_UsesOverrideConfigOrDefault()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"llmesh-port-{Guid.NewGuid():N}");
+        string configPath = Path.Combine(tempDir, "config.json");
+
+        try
+        {
+            LLMeshConfig config = ConfigStore.CreateStarterConfig();
+            config.GatewayPort = 13435;
+            ConfigStore.Save(config, configPath);
+
+            int fromFlag = ServiceCommandLineBuilder.ResolveGatewayPort(
+                $"\"C:\\Program Files\\LLMesh\\LLMesh.exe\" up --config \"{configPath}\" --gateway-port 12435");
+            int fromConfig = ServiceCommandLineBuilder.ResolveGatewayPort(
+                $"\"C:\\Program Files\\LLMesh\\LLMesh.exe\" up --config \"{configPath}\"");
+            int fromDefault = ServiceCommandLineBuilder.ResolveGatewayPort(
+                "\"C:\\Program Files\\LLMesh\\LLMesh.exe\" up",
+                Path.Combine(tempDir, "missing.json"));
+
+            Assert.Equal(12435, fromFlag);
+            Assert.Equal(13435, fromConfig);
+            Assert.Equal(11435, fromDefault);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task WindowsServiceManager_GetStatusAsync_ParsesGatewayUrlFromScQc()
+    {
+        var runner = new FakeProcessRunner((file, args) =>
+        {
+            if (file == "sc.exe" && args[0] == "query")
+                return new ProcessResult(0, "STATE              : 4  RUNNING", string.Empty);
+            if (file == "sc.exe" && args[0] == "qc")
+                return new ProcessResult(0, "BINARY_PATH_NAME   : \"C:\\Program Files\\LLMesh\\LLMesh.exe\" up --no-browser --service --gateway-port 12435", string.Empty);
+
+            return new ProcessResult(0, string.Empty, string.Empty);
+        });
+        var manager = new WindowsServiceManager(runner, () => true);
+
+        ServiceRuntimeStatus status = await manager.GetStatusAsync("LLMesh", CancellationToken.None);
+
+        Assert.True(status.IsInstalled);
+        Assert.True(status.IsRunning);
+        Assert.Equal("http://127.0.0.1:12435/v1", status.GatewayUrl);
     }
 
     private static IAnsiConsole CreateTestConsole(StringWriter writer)
@@ -182,7 +255,10 @@ public sealed class ServiceManagementTests
         }
     }
 
-    private sealed class FakeServiceManager : IServiceManager
+    private sealed class FakeServiceManager(
+        bool isInstalled = true,
+        bool isRunning = true,
+        string? gatewayUrl = "http://127.0.0.1:12435/v1") : IServiceManager
     {
         public Task<ServiceOperationResult> InstallAsync(ServiceOptions options, bool startImmediately, CancellationToken cancellationToken)
         {
@@ -209,10 +285,11 @@ public sealed class ServiceManagementTests
             return Task.FromResult(new ServiceRuntimeStatus
             {
                 ServiceName = serviceName,
-                IsInstalled = true,
-                IsRunning = true,
+                IsInstalled = isInstalled,
+                IsRunning = isRunning,
                 BackendName = "Fake",
-                StateDescription = "Running"
+                StateDescription = isRunning ? "Running" : isInstalled ? "Stopped" : "Not installed",
+                GatewayUrl = gatewayUrl
             });
         }
     }

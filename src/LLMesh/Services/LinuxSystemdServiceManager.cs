@@ -1,3 +1,5 @@
+using LLMesh.Config;
+
 namespace LLMesh.Services;
 
 public sealed class LinuxSystemdServiceManager(
@@ -107,13 +109,34 @@ public sealed class LinuxSystemdServiceManager(
         string state = activeResult.StandardOutput.Trim();
         bool isRunning = string.Equals(state, "active", StringComparison.OrdinalIgnoreCase);
 
+        string? execStart = null;
+        try
+        {
+            foreach (string line in await File.ReadAllLinesAsync(unitPath, cancellationToken))
+            {
+                string trimmed = line.Trim();
+                if (trimmed.StartsWith("ExecStart=", StringComparison.OrdinalIgnoreCase))
+                {
+                    execStart = trimmed["ExecStart=".Length..].Trim();
+                    break;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Ignore unreadable unit file and fall back to default config/port.
+        }
+
+        int gatewayPort = ServiceCommandLineBuilder.ResolveGatewayPort(execStart, ConfigStore.GetSystemConfigPath());
+
         return new ServiceRuntimeStatus
         {
             IsInstalled = true,
             IsRunning = isRunning,
             ServiceName = serviceName,
             BackendName = "systemd",
-            StateDescription = string.IsNullOrWhiteSpace(state) ? "installed" : state
+            StateDescription = string.IsNullOrWhiteSpace(state) ? "installed" : state,
+            GatewayUrl = $"http://127.0.0.1:{gatewayPort}/v1"
         };
     }
 

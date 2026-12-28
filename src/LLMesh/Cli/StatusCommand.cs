@@ -21,6 +21,11 @@ public sealed class StatusCommand(HttpClient httpClient, IAnsiConsole console) :
         if (overview == null)
             return 1;
 
+        string gatewayUrl = !string.IsNullOrWhiteSpace(overview.GatewayUrl)
+            ? overview.GatewayUrl
+            : $"http://127.0.0.1:{gatewayPort}/v1";
+        console.MarkupLine($"[bold]OpenAI API:[/] [cyan]{Markup.Escape(gatewayUrl)}[/]");
+
         if (overview.Nodes.Count == 0)
         {
             console.MarkupLine("[yellow]No mesh nodes discovered yet.[/]");

@@ -1,7 +1,14 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
 using LLMesh.Cli;
 using LLMesh.Config;
+using LLMesh.Discovery;
 using LLMesh.Models;
 using LLMesh.Models.Dtos;
+using LLMesh.Routing;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Logging.Abstractions;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -160,5 +167,61 @@ public sealed class ConfigAndMappingTests
         int exitCode = app.Run(new[] { "init", "--gateway-port", "99999" });
 
         Assert.NotEqual(0, exitCode);
+    }
+
+    [Fact]
+    public async Task StatusCommand_DisplaysOpenAiApiUrlFromGatewayEndpoint()
+    {
+        int port = GetFreeLoopbackPort();
+        var catalog = new ModelCatalog("local-node");
+        using var directClient = new HttpClient();
+        using var proxiedClient = new HttpClient();
+        var proxyService = new StreamingProxyService(
+            directClient,
+            proxiedClient,
+            NullLogger<StreamingProxyService>.Instance);
+
+        await using WebApplication gateway = LLMeshHostBuilder.BuildGatewayApp(
+            port,
+            catalog,
+            proxyService);
+        await gateway.StartAsync();
+
+        try
+        {
+            using var httpClient = new HttpClient();
+            string rawJson = await httpClient.GetStringAsync($"http://127.0.0.1:{port}/_llmesh/mesh");
+            MeshOverviewDto? overview = JsonSerializer.Deserialize<MeshOverviewDto>(rawJson);
+
+            Assert.NotNull(overview);
+            Assert.Equal(port, overview.GatewayPort);
+            Assert.Equal($"http://127.0.0.1:{port}/v1", overview.GatewayUrl);
+
+            using var writer = new StringWriter();
+            IAnsiConsole console = AnsiConsole.Create(new AnsiConsoleSettings
+            {
+                Ansi = AnsiSupport.No,
+                ColorSystem = ColorSystemSupport.NoColors,
+                Out = new AnsiConsoleOutput(writer)
+            });
+            CommandApp app = LLMeshCommandApp.Create(console, httpClient);
+
+            int exitCode = app.Run(new[] { "status", "--gateway-port", port.ToString() });
+            string output = writer.ToString();
+
+            Assert.Equal(0, exitCode);
+            Assert.Contains($"OpenAI API: http://127.0.0.1:{port}/v1", output);
+        }
+        finally
+        {
+            await gateway.StopAsync();
+        }
+    }
+
+    private static int GetFreeLoopbackPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 }

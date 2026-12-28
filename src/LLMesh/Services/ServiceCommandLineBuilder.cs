@@ -1,4 +1,5 @@
 using System.Text;
+using LLMesh.Config;
 
 namespace LLMesh.Services;
 
@@ -116,6 +117,77 @@ public static class ServiceCommandLineBuilder
         builder.AppendLine("[Install]");
         builder.AppendLine("WantedBy=multi-user.target");
         return builder.ToString();
+    }
+
+    public static int ResolveGatewayPort(string? commandLine, string? fallbackConfigPath = null)
+    {
+        List<string> tokens = TokenizeCommandLine(commandLine);
+        string? configPath = fallbackConfigPath;
+
+        for (int i = 0; i < tokens.Count - 1; i++)
+        {
+            if (string.Equals(tokens[i], "--gateway-port", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(tokens[i + 1], out int parsedPort) &&
+                parsedPort > 0 &&
+                parsedPort <= 65535)
+                return parsedPort;
+
+            if (string.Equals(tokens[i], "--config", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(tokens[i + 1]))
+                configPath = tokens[i + 1];
+        }
+
+        if (!string.IsNullOrWhiteSpace(configPath))
+        {
+            try
+            {
+                if (File.Exists(configPath))
+                    return ConfigStore.Load(configPath).GatewayPort;
+            }
+            catch (Exception)
+            {
+                // May be inaccessible without elevation or malformed; fall back to default port.
+            }
+        }
+
+        return new LLMeshConfig().GatewayPort;
+    }
+
+    private static List<string> TokenizeCommandLine(string? commandLine)
+    {
+        var tokens = new List<string>();
+        if (string.IsNullOrWhiteSpace(commandLine))
+            return tokens;
+
+        var current = new StringBuilder();
+        bool inQuotes = false;
+
+        foreach (char ch in commandLine)
+        {
+            if (ch == '"')
+            {
+                inQuotes = !inQuotes;
+                continue;
+            }
+
+            if (char.IsWhiteSpace(ch) && !inQuotes)
+            {
+                if (current.Length > 0)
+                {
+                    tokens.Add(current.ToString());
+                    current.Clear();
+                }
+
+                continue;
+            }
+
+            current.Append(ch);
+        }
+
+        if (current.Length > 0)
+            tokens.Add(current.ToString());
+
+        return tokens;
     }
 
     private static string QuoteArgument(string value)

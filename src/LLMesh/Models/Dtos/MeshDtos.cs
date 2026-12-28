@@ -19,6 +19,12 @@ public sealed class InboundNodeStatusDto
 
 public sealed class MeshOverviewDto
 {
+    [JsonPropertyName("gatewayUrl")]
+    public string GatewayUrl { get; set; } = string.Empty;
+
+    [JsonPropertyName("gatewayPort")]
+    public int GatewayPort { get; set; }
+
     [JsonPropertyName("nodes")]
     public List<MeshNodeSummaryDto> Nodes { get; set; } = new List<MeshNodeSummaryDto>();
 

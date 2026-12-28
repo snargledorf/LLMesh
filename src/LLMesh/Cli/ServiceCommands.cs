@@ -69,6 +69,8 @@ public sealed class ServiceInstallCommand(IServiceManager serviceManager, IAnsiC
 
         console.MarkupLine($"[green]{Markup.Escape(result.Message)}[/]");
 
+        int effectiveGatewayPort = options.GatewayPort ?? ConfigStore.Load(configPath).GatewayPort;
+
         var summary = new Table
         {
             Border = TableBorder.Rounded
@@ -76,6 +78,7 @@ public sealed class ServiceInstallCommand(IServiceManager serviceManager, IAnsiC
         summary.AddColumn("Setting");
         summary.AddColumn("Value");
         summary.AddRow("Service Name", Markup.Escape(options.ServiceName));
+        summary.AddRow("OpenAI API", $"[cyan]http://127.0.0.1:{effectiveGatewayPort}/v1[/]");
         summary.AddRow("Config", Markup.Escape(options.ConfigPath));
         summary.AddRow("State Dir", Markup.Escape(options.StateDir));
         summary.AddRow("Log File", Markup.Escape(options.LogFilePath));
@@ -185,6 +188,7 @@ public sealed class ServiceStatusCommand(IServiceManager serviceManager, IAnsiCo
         table.AddColumn("Backend");
         table.AddColumn("Installed");
         table.AddColumn("State");
+        table.AddColumn("OpenAI API");
 
         string installedMarkup = status.IsInstalled ? "[green]yes[/]" : "[dim]no[/]";
         string stateMarkup = status.IsRunning
@@ -193,11 +197,27 @@ public sealed class ServiceStatusCommand(IServiceManager serviceManager, IAnsiCo
                 ? $"[yellow]{Markup.Escape(status.StateDescription)}[/]"
                 : $"[dim]{Markup.Escape(status.StateDescription)}[/]";
 
+        string apiMarkup;
+        if (!status.IsInstalled)
+        {
+            apiMarkup = "[dim]-[/]";
+        }
+        else
+        {
+            string gatewayUrl = !string.IsNullOrWhiteSpace(status.GatewayUrl)
+                ? status.GatewayUrl
+                : $"http://127.0.0.1:{ServiceCommandLineBuilder.ResolveGatewayPort(null, ConfigStore.GetSystemConfigPath())}/v1";
+            apiMarkup = status.IsRunning
+                ? $"[cyan]{Markup.Escape(gatewayUrl)}[/]"
+                : $"[dim]{Markup.Escape(gatewayUrl)}[/]";
+        }
+
         table.AddRow(
             Markup.Escape(status.ServiceName),
             Markup.Escape(status.BackendName),
             installedMarkup,
-            stateMarkup);
+            stateMarkup,
+            apiMarkup);
 
         console.Write(table);
         return 0;

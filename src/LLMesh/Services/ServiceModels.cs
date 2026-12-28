@@ -33,5 +33,6 @@ public sealed class ServiceRuntimeStatus
     public string ServiceName { get; set; } = string.Empty;
     public string StateDescription { get; set; } = string.Empty;
     public string BackendName { get; set; } = string.Empty;
+    public string? GatewayUrl { get; set; }
     public string? Details { get; set; }
 }

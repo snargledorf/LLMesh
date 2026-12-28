@@ -95,12 +95,14 @@ public static class LLMeshHostBuilder
 
         app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
-        app.MapGet("/_llmesh/mesh", () =>
+        app.MapGet("/_llmesh/mesh", (HttpContext context) =>
         {
             NodeStatus localNode = catalog.GetLocalNode();
             IReadOnlyList<NodeStatus> remoteNodes = catalog.GetRemoteNodes();
             IReadOnlyList<AggregatedModelEntry> models = catalog.GetAggregatedModels();
-            MeshOverviewDto overview = DtoMappers.ToMeshOverviewDto(localNode, remoteNodes, models);
+            int effectivePort = context.Connection.LocalPort > 0 ? context.Connection.LocalPort : port;
+            string gatewayUrl = $"http://127.0.0.1:{effectivePort}/v1";
+            MeshOverviewDto overview = DtoMappers.ToMeshOverviewDto(localNode, remoteNodes, models, gatewayUrl, effectivePort);
             return Results.Ok(overview);
         });
 
