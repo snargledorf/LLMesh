@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using LLMesh.Config;
 using LLMesh.Discovery;
+using LLMesh.Discovery.Backends;
 using LLMesh.Models;
 using LLMesh.Routing;
 using LLMesh.Services;
@@ -41,8 +42,11 @@ public sealed class LLMeshWorkerService(
             proxiedHttpClient,
             loggerFactory.CreateLogger<StreamingProxyService>());
 
-        var localPoller = new LocalBackendPoller(
+        IReadOnlyList<ILocalBackend> localBackends = LocalBackendRegistry.CreateDefaultBackends(
             directHttpClient,
+            loggerFactory);
+        var localPoller = new LocalBackendPoller(
+            localBackends,
             loggerFactory.CreateLogger<LocalBackendPoller>());
         var peerClient = new PeerDiscoveryClient(
             proxiedHttpClient,
