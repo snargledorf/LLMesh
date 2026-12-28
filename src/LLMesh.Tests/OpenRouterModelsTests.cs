@@ -562,9 +562,94 @@ public sealed class OpenRouterModelsTests
     }
 
     [Fact]
-    public async Task LocalBackendPoller_EnrichesModalitiesFromLmStudioV0AndV1Fallback()
+    public async Task LocalBackendPoller_PrefersLmStudioV1ApiAndFallsBackToV0()
     {
-        await using WebApplication v0Server = CreateMockApp(app =>
+        await using WebApplication v1PreferredServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "qwen/qwen3.5-9b" },
+                    new { id = "qwen/qwen3.5-9b:2" },
+                    new { id = "unloaded-vision" },
+                    new { id = "text-only" },
+                    new { id = "embed-model" },
+                    new { id = "vlm-tool-only-caps" }
+                }
+            }));
+
+            // Real LM Studio v0 often omits vision capability and reports type="llm".
+            app.MapGet("/api/v0/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "qwen/qwen3.5-9b", type = "llm", loaded_context_length = 2048 },
+                    new { id = "text-only", type = "llm", max_context_length = 16384 }
+                }
+            }));
+
+            app.MapGet("/api/v1/models", () => Results.Json(new
+            {
+                models = new object[]
+                {
+                    new
+                    {
+                        type = "llm",
+                        key = "qwen/qwen3.5-9b",
+                        display_name = "Qwen3.5 9B",
+                        max_context_length = 262144,
+                        capabilities = new { vision = true, trained_for_tool_use = true },
+                        loaded_instances = new object[]
+                        {
+                            new
+                            {
+                                id = "qwen/qwen3.5-9b",
+                                config = new { context_length = 4096 }
+                            },
+                            new
+                            {
+                                id = "qwen/qwen3.5-9b:2",
+                                config = new { context_length = 32768 }
+                            }
+                        }
+                    },
+                    new
+                    {
+                        type = "llm",
+                        key = "unloaded-vision",
+                        max_context_length = 131072,
+                        capabilities = new { vision = true },
+                        loaded_instances = Array.Empty<object>()
+                    },
+                    new
+                    {
+                        type = "llm",
+                        key = "text-only",
+                        max_context_length = 65536,
+                        capabilities = new { vision = false }
+                    },
+                    new
+                    {
+                        type = "embedding",
+                        key = "embed-model",
+                        max_context_length = 8192
+                    },
+                    new
+                    {
+                        type = "vlm",
+                        key = "vlm-tool-only-caps",
+                        max_context_length = 32768,
+                        capabilities = new { trained_for_tool_use = true }
+                    }
+                }
+            }));
+        });
+        await v1PreferredServer.StartAsync();
+
+        await using WebApplication v0FallbackServer = CreateMockApp(app =>
         {
             app.MapGet("/v1/models", () => Results.Json(new
             {
@@ -577,6 +662,7 @@ public sealed class OpenRouterModelsTests
                 }
             }));
 
+            app.MapGet("/api/v1/models", () => Results.NotFound());
             app.MapGet("/api/v0/models", () => Results.Json(new
             {
                 @object = "list",
@@ -588,63 +674,52 @@ public sealed class OpenRouterModelsTests
                 }
             }));
         });
-        await v0Server.StartAsync();
-
-        await using WebApplication v1Server = CreateMockApp(app =>
-        {
-            app.MapGet("/v1/models", () => Results.Json(new
-            {
-                @object = "list",
-                data = new object[]
-                {
-                    new { id = "lms-v1-vision" },
-                    new { id = "lms-v1-text" }
-                }
-            }));
-
-            app.MapGet("/api/v0/models", () => Results.NotFound());
-            app.MapGet("/api/v1/models", () => Results.Json(new
-            {
-                @object = "list",
-                data = new object[]
-                {
-                    new
-                    {
-                        id = "lms-v1-vision",
-                        max_context_length = 32768,
-                        capabilities = new { vision = true, trained_for_tool_use = true }
-                    },
-                    new
-                    {
-                        id = "lms-v1-text",
-                        max_context_length = 65536,
-                        capabilities = new { vision = false }
-                    }
-                }
-            }));
-        });
-        await v1Server.StartAsync();
+        await v0FallbackServer.StartAsync();
 
         using var httpClient = new HttpClient();
         var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
 
+        (_, List<BackendModel> v1Models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "LM Studio V1", BaseUrl = $"{GetServerUrl(v1PreferredServer)}/v1", Enabled = true }
+        }, CancellationToken.None);
+
+        BackendModel primary = v1Models.Single(m => m.Id == "qwen/qwen3.5-9b");
+        Assert.Equal(4096, primary.ContextLength);
+        Assert.Equal("text+image->text", primary.Modality);
+        Assert.Equal(new[] { "text", "image" }, primary.InputModalities);
+        Assert.Equal("Qwen3.5 9B", primary.Name);
+
+        BackendModel secondary = v1Models.Single(m => m.Id == "qwen/qwen3.5-9b:2");
+        Assert.Equal(32768, secondary.ContextLength);
+        Assert.Equal("text+image->text", secondary.Modality);
+        Assert.Equal("Qwen3.5 9B", secondary.Name);
+
+        BackendModel unloaded = v1Models.Single(m => m.Id == "unloaded-vision");
+        Assert.Equal(131072, unloaded.ContextLength);
+        Assert.Equal("text+image->text", unloaded.Modality);
+
+        BackendModel textOnly = v1Models.Single(m => m.Id == "text-only");
+        Assert.Equal(65536, textOnly.ContextLength);
+        Assert.Equal("text->text", textOnly.Modality);
+
+        BackendModel embed = v1Models.Single(m => m.Id == "embed-model");
+        Assert.Equal(8192, embed.ContextLength);
+        Assert.Equal("text->embeddings", embed.Modality);
+
+        BackendModel vlmToolOnlyCaps = v1Models.Single(m => m.Id == "vlm-tool-only-caps");
+        Assert.Equal(32768, vlmToolOnlyCaps.ContextLength);
+        Assert.Equal("text+image->text", vlmToolOnlyCaps.Modality);
+
         (_, List<BackendModel> v0Models) = await poller.PollAsync(new List<BackendConfig>
         {
-            new BackendConfig { Name = "LM Studio V0", BaseUrl = $"{GetServerUrl(v0Server)}/v1", Enabled = true }
+            new BackendConfig { Name = "LM Studio V0", BaseUrl = $"{GetServerUrl(v0FallbackServer)}/v1", Enabled = true }
         }, CancellationToken.None);
 
         Assert.Equal("text+image->text", v0Models.Single(m => m.Id == "vision-model").Modality);
         Assert.Equal(32768, v0Models.Single(m => m.Id == "vision-model").ContextLength);
         Assert.Equal("text->text", v0Models.Single(m => m.Id == "text-model").Modality);
         Assert.Equal("text->embeddings", v0Models.Single(m => m.Id == "embed-model").Modality);
-
-        (_, List<BackendModel> v1Models) = await poller.PollAsync(new List<BackendConfig>
-        {
-            new BackendConfig { Name = "LM Studio V1", BaseUrl = $"{GetServerUrl(v1Server)}/v1", Enabled = true }
-        }, CancellationToken.None);
-
-        Assert.Equal("text+image->text", v1Models.Single(m => m.Id == "lms-v1-vision").Modality);
-        Assert.Equal("text->text", v1Models.Single(m => m.Id == "lms-v1-text").Modality);
     }
 
     [Fact]

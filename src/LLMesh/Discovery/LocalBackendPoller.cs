@@ -207,40 +207,70 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
     {
         try
         {
-            using JsonDocument? doc = await GetJsonAsync($"{rootUrl}/api/v0/models", apiKey, cancellationToken)
-                ?? await GetJsonAsync($"{rootUrl}/api/v1/models", apiKey, cancellationToken);
+            using JsonDocument? doc = await GetJsonAsync($"{rootUrl}/api/v1/models", apiKey, cancellationToken)
+                ?? await GetJsonAsync($"{rootUrl}/api/v0/models", apiKey, cancellationToken);
             if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object)
                 return;
 
             JsonElement listElement = default;
-            bool foundList = doc.RootElement.TryGetProperty("data", out listElement) && listElement.ValueKind == JsonValueKind.Array;
+            bool foundList = doc.RootElement.TryGetProperty("models", out listElement) && listElement.ValueKind == JsonValueKind.Array;
             if (!foundList)
-                foundList = doc.RootElement.TryGetProperty("models", out listElement) && listElement.ValueKind == JsonValueKind.Array;
+                foundList = doc.RootElement.TryGetProperty("data", out listElement) && listElement.ValueKind == JsonValueKind.Array;
 
             if (!foundList)
                 return;
 
             var contextById = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var modalityById = new Dictionary<string, ModalityInfo>(StringComparer.OrdinalIgnoreCase);
+            var nameById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (JsonElement item in listElement.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object)
                     continue;
 
+                string? key = TryReadNonEmptyString(item, "key");
                 string? id = TryReadNonEmptyString(item, "id");
-                if (string.IsNullOrWhiteSpace(id))
-                    continue;
-
-                int? ctx = TryReadPositiveIntProperty(item, "loaded_context_length")
+                string? displayName = TryReadNonEmptyString(item, "display_name");
+                int? baseCtx = TryReadPositiveIntProperty(item, "loaded_context_length")
                     ?? TryReadPositiveIntProperty(item, "max_context_length");
-
-                if (ctx.HasValue)
-                    contextById[id] = ctx.Value;
-
                 ModalityInfo? modality = ExtractModality(item);
-                if (modality != null)
-                    modalityById[id] = modality;
+
+                int? firstLoadedCtx = null;
+                var loadedInstances = new List<(string? InstanceId, int? ContextLength)>();
+                if (item.TryGetProperty("loaded_instances", out JsonElement instancesElement) &&
+                    instancesElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement instance in instancesElement.EnumerateArray())
+                    {
+                        if (instance.ValueKind != JsonValueKind.Object)
+                            continue;
+
+                        string? instanceId = TryReadNonEmptyString(instance, "id");
+                        int? instanceCtx = null;
+                        if (instance.TryGetProperty("config", out JsonElement configElement) &&
+                            configElement.ValueKind == JsonValueKind.Object)
+                            instanceCtx = TryReadPositiveIntProperty(configElement, "context_length");
+
+                        if (!firstLoadedCtx.HasValue && instanceCtx.HasValue)
+                            firstLoadedCtx = instanceCtx.Value;
+
+                        loadedInstances.Add((instanceId, instanceCtx));
+                    }
+                }
+
+                int? primaryCtx = firstLoadedCtx ?? baseCtx;
+                if (!string.IsNullOrWhiteSpace(key))
+                    RegisterLmStudioMetadata(key, primaryCtx, modality, displayName, contextById, modalityById, nameById);
+
+                if (!string.IsNullOrWhiteSpace(id))
+                    RegisterLmStudioMetadata(id, primaryCtx, modality, displayName, contextById, modalityById, nameById);
+
+                foreach ((string? instanceId, int? instanceCtx) in loadedInstances)
+                {
+                    if (!string.IsNullOrWhiteSpace(instanceId))
+                        RegisterLmStudioMetadata(instanceId, instanceCtx ?? baseCtx, modality, displayName, contextById, modalityById, nameById);
+                }
             }
 
             foreach (ParsedModelEntry entry in parsedModels)
@@ -256,6 +286,9 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
                     ApplyModality(entry.Model, modality);
                     entry.HasModality = true;
                 }
+
+                if (string.IsNullOrWhiteSpace(entry.Model.Name) && nameById.TryGetValue(entry.Model.Id, out string? name))
+                    entry.Model.Name = name;
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -266,6 +299,25 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
         {
             logger.LogDebug(ex, "LM Studio native metadata probe failed at {RootUrl}.", rootUrl);
         }
+    }
+
+    private static void RegisterLmStudioMetadata(
+        string identifier,
+        int? contextLength,
+        ModalityInfo? modality,
+        string? displayName,
+        Dictionary<string, int> contextById,
+        Dictionary<string, ModalityInfo> modalityById,
+        Dictionary<string, string> nameById)
+    {
+        if (contextLength.HasValue)
+            contextById[identifier] = contextLength.Value;
+
+        if (modality != null)
+            modalityById[identifier] = modality;
+
+        if (!string.IsNullOrWhiteSpace(displayName))
+            nameById[identifier] = displayName;
     }
 
     private async Task TryEnrichFromLlamaCppPropsAsync(
@@ -570,16 +622,26 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
             metaModalities.ValueKind == JsonValueKind.Object)
             return ParseModalityFlagsObject(metaModalities);
 
+        string? type = TryReadNonEmptyString(item, "type");
         if (item.TryGetProperty("capabilities", out JsonElement capabilities))
         {
-            if (capabilities.ValueKind == JsonValueKind.Object)
-                return ParseModalityFlagsObject(capabilities);
+            if (capabilities.ValueKind == JsonValueKind.Object && HasAnyModalityFlag(capabilities))
+            {
+                ModalityInfo fromCaps = ParseModalityFlagsObject(capabilities);
+                if (string.Equals(type, "vlm", StringComparison.OrdinalIgnoreCase))
+                    AddUnique(fromCaps.InputModalities, "image");
+
+                if (string.Equals(type, "embeddings", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(type, "embedding", StringComparison.OrdinalIgnoreCase))
+                    fromCaps.OutputModalities = new List<string> { "embeddings" };
+
+                return BuildModalityInfo(fromCaps.InputModalities, fromCaps.OutputModalities);
+            }
 
             if (capabilities.ValueKind == JsonValueKind.Array)
                 return ParseCapabilitiesArray(capabilities);
         }
 
-        string? type = TryReadNonEmptyString(item, "type");
         if (!string.IsNullOrWhiteSpace(type))
         {
             if (string.Equals(type, "vlm", StringComparison.OrdinalIgnoreCase))
@@ -594,6 +656,15 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
         }
 
         return null;
+    }
+
+    private static bool HasAnyModalityFlag(JsonElement obj)
+    {
+        return obj.TryGetProperty("vision", out _) ||
+            obj.TryGetProperty("image", out _) ||
+            obj.TryGetProperty("audio", out _) ||
+            obj.TryGetProperty("video", out _) ||
+            obj.TryGetProperty("file", out _);
     }
 
     private static ModalityInfo? ParseStructuredModality(JsonElement obj)
