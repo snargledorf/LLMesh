@@ -1,0 +1,54 @@
+using System.ComponentModel;
+using Spectre.Console;
+using Spectre.Console.Cli;
+
+namespace LLMesh.Cli;
+
+public class MeshCommandSettings : CommandSettings
+{
+    [CommandOption("--config <PATH>")]
+    [Description("Path to a custom config.json file.")]
+    public string? ConfigPath { get; init; }
+
+    [CommandOption("--gateway-port <PORT>")]
+    [Description("Override the local OpenAI-compatible gateway port (default: 11435).")]
+    public int? GatewayPort { get; init; }
+
+    public override ValidationResult Validate()
+    {
+        if (GatewayPort.HasValue && (GatewayPort.Value <= 0 || GatewayPort.Value > 65535))
+            return ValidationResult.Error("Gateway port must be an integer between 1 and 65535.");
+
+        return ValidationResult.Success();
+    }
+}
+
+public sealed class InitCommandSettings : MeshCommandSettings
+{
+    [CommandOption("--hostname <NAME>")]
+    [Description("Override the mesh node hostname in the starter config.")]
+    public string? Hostname { get; init; }
+
+    [CommandOption("--mesh-tag <TAG>")]
+    [Description("Filter peers by Tailscale ACL tag (e.g. tag:llmesh).")]
+    public string? MeshTag { get; init; }
+
+    [CommandOption("--force")]
+    [Description("Overwrite an existing config.json file.")]
+    public bool Force { get; init; }
+}
+
+public sealed class UpCommandSettings : MeshCommandSettings
+{
+    [CommandOption("--hostname <NAME>")]
+    [Description("Override the mesh node hostname.")]
+    public string? Hostname { get; init; }
+
+    [CommandOption("--mesh-tag <TAG>")]
+    [Description("Filter peers by Tailscale ACL tag (e.g. tag:llmesh).")]
+    public string? MeshTag { get; init; }
+
+    [CommandOption("--no-browser")]
+    [Description("Do not automatically open the browser for Tailscale login.")]
+    public bool NoBrowser { get; init; }
+}

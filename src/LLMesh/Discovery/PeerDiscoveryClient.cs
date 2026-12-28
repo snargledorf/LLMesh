@@ -1,0 +1,93 @@
+using System.Text.Json;
+using LLMesh.Models;
+using LLMesh.Models.Dtos;
+
+namespace LLMesh.Discovery;
+
+public sealed class PeerDiscoveryClient(
+    HttpClient proxiedHttpClient,
+    int meshPort,
+    ILogger<PeerDiscoveryClient> logger)
+{
+    public async Task<List<NodeStatus>> PollPeersAsync(
+        IReadOnlyList<MeshPeer> peers,
+        CancellationToken cancellationToken)
+    {
+        var tasks = new List<Task<NodeStatus?>>(peers.Count);
+        foreach (MeshPeer peer in peers)
+        {
+            if (!peer.IsOnline)
+                continue;
+
+            tasks.Add(ProbePeerAsync(peer, cancellationToken));
+        }
+
+        NodeStatus?[] results = await Task.WhenAll(tasks);
+
+        var discovered = new List<NodeStatus>();
+        foreach (NodeStatus? node in results)
+        {
+            if (node != null)
+                discovered.Add(node);
+        }
+
+        return discovered;
+    }
+
+    private async Task<NodeStatus?> ProbePeerAsync(MeshPeer peer, CancellationToken cancellationToken)
+    {
+        string targetHost = !string.IsNullOrWhiteSpace(peer.TailscaleIp)
+            ? peer.TailscaleIp
+            : peer.DnsName;
+
+        if (string.IsNullOrWhiteSpace(targetHost))
+            return null;
+
+        string targetBaseUrl = $"http://{targetHost}:{meshPort}";
+        string statusUrl = $"{targetBaseUrl}/_llmesh/status";
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+            using HttpResponseMessage response = await proxiedHttpClient.GetAsync(statusUrl, timeoutCts.Token);
+            if (!response.IsSuccessStatusCode)
+            {
+                logger.LogDebug("Peer {Host} returned HTTP {StatusCode} on /_llmesh/status", peer.Hostname, response.StatusCode);
+                return null;
+            }
+
+            await using Stream stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token);
+            InboundNodeStatusDto? dto = await JsonSerializer.DeserializeAsync<InboundNodeStatusDto>(
+                stream,
+                cancellationToken: timeoutCts.Token);
+
+            if (dto == null)
+                return null;
+
+            string nodeHostname = string.IsNullOrWhiteSpace(dto.Hostname) ? peer.Hostname : dto.Hostname;
+            return new NodeStatus
+            {
+                Hostname = nodeHostname,
+                IsLocal = false,
+                IsOnline = true,
+                ConnectionType = peer.ConnectionType,
+                RelayRegion = peer.RelayRegion,
+                TargetBaseUrl = targetBaseUrl,
+                OnlineBackends = new List<string>(dto.OnlineBackends),
+                ModelIds = new List<string>(dto.Models),
+                LastUpdated = dto.UpdatedAt == default ? DateTimeOffset.UtcNow : dto.UpdatedAt
+            };
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Peer {Host} ({Url}) is not reachable as an LLMesh node.", peer.Hostname, statusUrl);
+            return null;
+        }
+    }
+}

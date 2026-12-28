@@ -1,0 +1,15 @@
+# .NET build artifacts
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+*.cache
+
+# Go build artifacts
+src/tsnet-proxy/tsnet-proxy.exe
+src/tsnet-proxy/tsnet-proxy
+*.exe
+
+# Local runtime state
+tsnet-state/
