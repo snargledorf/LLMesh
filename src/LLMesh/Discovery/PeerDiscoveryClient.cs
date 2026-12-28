@@ -71,6 +71,33 @@ public sealed class PeerDiscoveryClient(
 
             // Always derive identity from Tailscale-authenticated peer metadata rather than untrusted payload fields.
             string authoritativeHostname = GetAuthoritativeHostname(peer);
+
+            var remoteModels = new List<RemoteModelMetadata>();
+            var modelIds = new List<string>(dto.Models);
+            var seenIds = new HashSet<string>(dto.Models, StringComparer.OrdinalIgnoreCase);
+
+            foreach (NodeModelMetadataDto detail in dto.ModelDetails)
+            {
+                if (string.IsNullOrWhiteSpace(detail.Id))
+                    continue;
+
+                remoteModels.Add(new RemoteModelMetadata
+                {
+                    Id = detail.Id,
+                    Name = detail.Name,
+                    Description = detail.Description,
+                    Created = detail.Created,
+                    ContextLength = detail.ContextLength,
+                    MaxCompletionTokens = detail.MaxCompletionTokens,
+                    Modality = detail.Modality,
+                    InputModalities = detail.InputModalities != null ? new List<string>(detail.InputModalities) : null,
+                    OutputModalities = detail.OutputModalities != null ? new List<string>(detail.OutputModalities) : null
+                });
+
+                if (seenIds.Add(detail.Id))
+                    modelIds.Add(detail.Id);
+            }
+
             return new NodeStatus
             {
                 Hostname = authoritativeHostname,
@@ -80,7 +107,8 @@ public sealed class PeerDiscoveryClient(
                 RelayRegion = peer.RelayRegion,
                 TargetBaseUrl = targetBaseUrl,
                 OnlineBackends = new List<string>(dto.OnlineBackends),
-                ModelIds = new List<string>(dto.Models),
+                RemoteModels = remoteModels,
+                ModelIds = modelIds,
                 LastUpdated = dto.UpdatedAt == default ? DateTimeOffset.UtcNow : dto.UpdatedAt
             };
         }

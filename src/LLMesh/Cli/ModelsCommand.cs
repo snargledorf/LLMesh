@@ -45,15 +45,21 @@ public sealed class ModelsCommand(HttpClient httpClient, IAnsiConsole console) :
         table.AddColumn("Model ID");
         table.AddColumn("Owned By");
         table.AddColumn("Route");
+        table.AddColumn("Context");
+        table.AddColumn("Modality");
         table.AddColumn("Upstream ID");
 
         foreach (MeshModelSummaryDto model in overview.Models)
         {
             string routeMarkup = model.IsLocal ? "[green]local[/]" : "[cyan]remote[/]";
+            string contextText = model.ContextLength.HasValue ? model.ContextLength.Value.ToString("N0") : "-";
+            string modalityText = !string.IsNullOrWhiteSpace(model.Modality) ? model.Modality : "-";
             table.AddRow(
                 Markup.Escape(model.Id),
                 Markup.Escape(model.OwnedBy),
                 routeMarkup,
+                Markup.Escape(contextText),
+                Markup.Escape(modalityText),
                 Markup.Escape(model.UpstreamModelId));
         }
 
