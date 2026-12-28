@@ -15,8 +15,15 @@
     <PackageReference Include="Spectre.Console.Cli" Version="0.53.1" />
   </ItemGroup>
 
-  <ItemGroup Condition="Exists('..\tsnet-proxy\tsnet-proxy.exe')">
+  <ItemGroup Condition="Exists('..\tsnet-proxy\tsnet-proxy.exe') And ('$(RuntimeIdentifier)' == '' Or $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win')))">
     <None Include="..\tsnet-proxy\tsnet-proxy.exe" Link="tsnet-proxy.exe">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('..\tsnet-proxy\tsnet-proxy') And ('$(RuntimeIdentifier)' == '' Or !$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win')))">
+    <None Include="..\tsnet-proxy\tsnet-proxy" Link="tsnet-proxy">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </None>

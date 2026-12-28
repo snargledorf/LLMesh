@@ -94,12 +94,7 @@ public sealed class ConfigAndMappingTests
     public void CommandApp_Help_DisplaysAllCommands()
     {
         using var writer = new StringWriter();
-        IAnsiConsole console = AnsiConsole.Create(new AnsiConsoleSettings
-        {
-            Ansi = AnsiSupport.No,
-            ColorSystem = ColorSystemSupport.NoColors,
-            Out = new AnsiConsoleOutput(writer)
-        });
+        IAnsiConsole console = CreateTestConsole(writer);
         using var httpClient = new HttpClient();
         CommandApp app = LLMeshCommandApp.Create(console, httpClient);
 
@@ -122,12 +117,7 @@ public sealed class ConfigAndMappingTests
         try
         {
             using var writer = new StringWriter();
-            IAnsiConsole console = AnsiConsole.Create(new AnsiConsoleSettings
-            {
-                Ansi = AnsiSupport.No,
-                ColorSystem = ColorSystemSupport.NoColors,
-                Out = new AnsiConsoleOutput(writer)
-            });
+            IAnsiConsole console = CreateTestConsole(writer);
             using var httpClient = new HttpClient();
             CommandApp app = LLMeshCommandApp.Create(console, httpClient);
 
@@ -155,12 +145,7 @@ public sealed class ConfigAndMappingTests
     public void CommandApp_InvalidGatewayPort_ReturnsError()
     {
         using var writer = new StringWriter();
-        IAnsiConsole console = AnsiConsole.Create(new AnsiConsoleSettings
-        {
-            Ansi = AnsiSupport.No,
-            ColorSystem = ColorSystemSupport.NoColors,
-            Out = new AnsiConsoleOutput(writer)
-        });
+        IAnsiConsole console = CreateTestConsole(writer);
         using var httpClient = new HttpClient();
         CommandApp app = LLMeshCommandApp.Create(console, httpClient);
 
@@ -198,12 +183,7 @@ public sealed class ConfigAndMappingTests
             Assert.Equal($"http://127.0.0.1:{port}/v1", overview.GatewayUrl);
 
             using var writer = new StringWriter();
-            IAnsiConsole console = AnsiConsole.Create(new AnsiConsoleSettings
-            {
-                Ansi = AnsiSupport.No,
-                ColorSystem = ColorSystemSupport.NoColors,
-                Out = new AnsiConsoleOutput(writer)
-            });
+            IAnsiConsole console = CreateTestConsole(writer);
             CommandApp app = LLMeshCommandApp.Create(console, httpClient);
 
             int exitCode = app.Run(new[] { "status", "--gateway-port", port.ToString() });
@@ -216,6 +196,17 @@ public sealed class ConfigAndMappingTests
         {
             await gateway.StopAsync();
         }
+    }
+
+    private static IAnsiConsole CreateTestConsole(StringWriter writer)
+    {
+        return AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Enrichment = new ProfileEnrichment { UseDefaultEnrichers = false },
+            Out = new AnsiConsoleOutput(writer)
+        });
     }
 
     private static int GetFreeLoopbackPort()
