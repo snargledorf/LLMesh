@@ -1,0 +1,121 @@
+name: Canary
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Prepare canary metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Checkout repository tags
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Resolve canary version
+        id: meta
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          latest_tag="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
+          if [ -n "$latest_tag" ]; then
+            base_version="${latest_tag#v}"
+            base_version="${base_version%%-*}"
+          else
+            base_version="0.1.0"
+          fi
+
+          short_sha="${GITHUB_SHA:0:7}"
+          version="${base_version}-canary.${GITHUB_RUN_NUMBER}.${short_sha}"
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "Resolved canary version: $version"
+
+  build:
+    name: Build canary assets
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-release-assets.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+
+  publish-canary:
+    name: Publish Canary Pre-release
+    runs-on: ubuntu-latest
+    needs: [prepare, build]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        if: github.ref == 'refs/heads/main'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Download built canary assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum LLMesh-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload canary bundle artifact (non-main dispatch)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: canary-bundle-${{ needs.prepare.outputs.version }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Replace rolling canary release and tag
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          if gh release view canary >/dev/null 2>&1; then
+            gh release delete canary --yes
+          fi
+
+          git tag -f canary "$GITHUB_SHA"
+          git push --force origin refs/tags/canary
+
+      - name: Publish Canary GitHub Pre-release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: canary
+          name: Canary (${{ needs.prepare.outputs.version }})
+          prerelease: true
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: dist/*
+          body: |
+            > **Warning:** This is an automated **Canary** (unstable pre-release) build created from a merge to `main`. It may contain incomplete features or bugs. For stable releases, use the latest versioned release instead.
+
+            - **Version:** `${{ needs.prepare.outputs.version }}`
+            - **Commit:** `${{ github.sha }}`
+            - **Workflow Run:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

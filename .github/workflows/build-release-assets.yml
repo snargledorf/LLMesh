@@ -1,0 +1,180 @@
+name: Build Release Assets
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Build version string without leading v'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows (win-x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: src/tsnet-proxy/go.mod
+          cache: true
+          cache-dependency-path: src/tsnet-proxy/go.sum
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Vet, test, and build Go sidecar
+        working-directory: src/tsnet-proxy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -v ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -ldflags "-s -w" -o tsnet-proxy.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Restore, build, and test .NET solution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet restore src/LLMesh/LLMesh.sln
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build src/LLMesh/LLMesh.sln -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test src/LLMesh/LLMesh.sln -c Release --no-build --verbosity normal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows installer and self-contained publish
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\installer\build-installer.ps1 -Version $env:VERSION -Configuration Release -InstallInnoSetup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows release assets
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releaseAssets = "release-assets"
+          $portableStage = "artifacts\portable\win-x64"
+          $installerPath = "artifacts\installer\LLMesh-Setup-$($env:VERSION)-win-x64.exe"
+
+          New-Item -ItemType Directory -Path $releaseAssets -Force | Out-Null
+          if (Test-Path $portableStage) {
+            Remove-Item -Path $portableStage -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $portableStage -Force | Out-Null
+
+          Copy-Item -Path "artifacts\publish\win-x64\*" -Destination $portableStage -Recurse -Force
+          Copy-Item -Path "config.sample.json" -Destination $portableStage -Force
+          Copy-Item -Path "README.md" -Destination $portableStage -Force
+
+          Compress-Archive -Path "$portableStage\*" -DestinationPath "$releaseAssets\LLMesh-$($env:VERSION)-win-x64.zip" -Force
+
+          if (-not (Test-Path $installerPath)) {
+            throw "Expected Windows installer not found: $installerPath"
+          }
+          Copy-Item -Path $installerPath -Destination $releaseAssets -Force
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-win-x64
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (${{ matrix.rid }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            goarch: amd64
+            run_tests: true
+          - rid: linux-arm64
+            goarch: arm64
+            run_tests: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: src/tsnet-proxy/go.mod
+          cache: true
+          cache-dependency-path: src/tsnet-proxy/go.sum
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Vet and test Go sidecar
+        if: matrix.run_tests
+        working-directory: src/tsnet-proxy
+        run: |
+          go vet ./...
+          go test -v -race ./...
+
+      - name: Build Linux Go sidecar
+        working-directory: src/tsnet-proxy
+        env:
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" go build -ldflags "-s -w" -o tsnet-proxy .
+          chmod +x tsnet-proxy
+
+      - name: Restore, build, and test .NET solution
+        if: matrix.run_tests
+        run: |
+          dotnet restore src/LLMesh/LLMesh.sln
+          dotnet build src/LLMesh/LLMesh.sln -c Release --no-restore
+          dotnet test src/LLMesh/LLMesh.sln -c Release --no-build --verbosity normal
+
+      - name: Publish and package Linux release asset
+        env:
+          VERSION: ${{ inputs.version }}
+          RID: ${{ matrix.rid }}
+        run: |
+          dotnet publish src/LLMesh/LLMesh.csproj \
+            -c Release \
+            -r "$RID" \
+            --self-contained true \
+            "-p:Version=$VERSION" \
+            -o "artifacts/publish/$RID"
+
+          test -f "artifacts/publish/$RID/LLMesh"
+          test -f "artifacts/publish/$RID/tsnet-proxy"
+          chmod +x "artifacts/publish/$RID/LLMesh" "artifacts/publish/$RID/tsnet-proxy"
+
+          cp config.sample.json "artifacts/publish/$RID/"
+          cp README.md "artifacts/publish/$RID/"
+
+          mkdir -p release-assets
+          tar -C "artifacts/publish/$RID" -czf "release-assets/LLMesh-${VERSION}-${RID}.tar.gz" .
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.rid }}
+          path: release-assets/*
+          if-no-files-found: error
