@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: Build & Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows
+            sidecar_out: tsnet-proxy.exe
+            go_test_args: "-v ./..."
+          - os: ubuntu-latest
+            name: Linux
+            sidecar_out: tsnet-proxy
+            go_test_args: "-v -race ./..."
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: src/tsnet-proxy/go.mod
+          cache: true
+          cache-dependency-path: src/tsnet-proxy/go.sum
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Vet and test Go sidecar
+        working-directory: src/tsnet-proxy
+        shell: bash
+        env:
+          GO_TEST_ARGS: ${{ matrix.go_test_args }}
+        run: |
+          go vet ./...
+          read -r -a args <<< "$GO_TEST_ARGS"
+          go test "${args[@]}"
+
+      - name: Build Go sidecar
+        working-directory: src/tsnet-proxy
+        shell: bash
+        env:
+          SIDECAR_OUT: ${{ matrix.sidecar_out }}
+        run: |
+          go build -ldflags "-s -w" -o "$SIDECAR_OUT" .
+
+      - name: Restore .NET dependencies
+        run: dotnet restore src/LLMesh/LLMesh.sln
+
+      - name: Build .NET solution
+        run: dotnet build src/LLMesh/LLMesh.sln -c Release --no-restore
+
+      - name: Test .NET solution
+        run: >-
+          dotnet test src/LLMesh/LLMesh.sln -c Release --no-build
+          --verbosity normal
+          --logger "trx;LogFileName=test-results.trx"
+          --results-directory TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.name }}
+          path: TestResults/**/*.trx
+          retention-days: 14
+          if-no-files-found: ignore
