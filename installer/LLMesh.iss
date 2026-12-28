@@ -35,7 +35,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "addtopath"; Description: "Add LLMesh to system PATH so you can run 'llmesh' from any terminal"; GroupDescription: "Integration:"
-Name: "initconfig"; Description: "Create starter config.json in %ProgramData%\LLMesh (if not already present)"; GroupDescription: "Configuration:"
+Name: "initconfig"; Description: "Create starter config.json (if not already present)"; GroupDescription: "Configuration:"
 Name: "installservice"; Description: "Install LLMesh as a Windows Service (starts at boot with automatic restart on failure)"; GroupDescription: "Windows Service:"; Flags: unchecked
 Name: "service_start"; Description: "Start the LLMesh Windows Service immediately after installation"; GroupDescription: "Windows Service:"
 
@@ -44,11 +44,9 @@ Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Source: "..\config.sample.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
-[Icons]
-Name: "{autoprograms}\LLMesh (Start Interactive)"; Filename: "{cmd}"; Parameters: "/k """"{app}\LLMesh.exe"" up --config ""{commonappdata}\LLMesh\config.json"""""; WorkingDir: "{app}"; Comment: "Start LLMesh interactively (use for first-time Tailscale login)"
-
 [Run]
-Filename: "{cmd}"; Parameters: "/k """"{app}\LLMesh.exe"" up --config ""{commonappdata}\LLMesh\config.json"""""; WorkingDir: "{app}"; Description: "Launch LLMesh interactively now (recommended for first-time Tailscale browser login)"; Flags: postinstall skipifsilent unchecked runasoriginaluser
+Filename: "{cmd}"; Parameters: "/k """"{app}\LLMesh.exe"" login"""; WorkingDir: "{app}"; Description: "Sign in to Tailscale now (connects to the running LLMesh Windows Service)"; Flags: postinstall skipifsilent runasoriginaluser; Check: ShouldPromptServiceLogin
+Filename: "{cmd}"; Parameters: "/k """"{app}\LLMesh.exe"" up"""; WorkingDir: "{app}"; Description: "Launch LLMesh interactively now (user mode)"; Flags: postinstall skipifsilent unchecked runasoriginaluser; Check: not ShouldPromptServiceLogin
 
 [UninstallRun]
 Filename: "{app}\LLMesh.exe"; Parameters: "service uninstall"; RunOnceId: "UninstallSystemService"; Flags: runhidden waituntilterminated
@@ -159,14 +157,23 @@ begin
     Exec(ExistingExe, 'service stop', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-procedure RunPostInstallAction(const ExePath, Params, ActionLabel: String);
+function ShouldPromptServiceLogin: Boolean;
+begin
+  Result := WizardIsTaskSelected('installservice') and WizardIsTaskSelected('service_start');
+end;
+
+procedure RunPostInstallAction(const ExePath, Params, ActionLabel: String; const RunElevated: Boolean);
 var
   ResultCode: Integer;
   Ok: Boolean;
 begin
-  Ok := Exec(ExePath, Params, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if RunElevated then
+    Ok := Exec(ExePath, Params, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else
+    Ok := ExecAsOriginalUser(ExePath, Params, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
   if ((not Ok) or (ResultCode <> 0)) and (not WizardSilent) then
-    MsgBox(ActionLabel + ' failed (exit code ' + IntToStr(ResultCode) + '). You can retry from an elevated terminal by running:' + #13#10 + #13#10 + '  llmesh ' + Params, mbError, MB_OK);
+    MsgBox(ActionLabel + ' failed (exit code ' + IntToStr(ResultCode) + '). You can retry from a terminal by running:' + #13#10 + #13#10 + '  llmesh ' + Params, mbError, MB_OK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -184,9 +191,6 @@ begin
   if WizardIsTaskSelected('addtopath') then
     AddAppToPath(ExpandConstant('{app}'));
 
-  if WizardIsTaskSelected('initconfig') and (not FileExists(ConfigPath)) then
-    RunPostInstallAction(ExePath, 'init --config "' + ConfigPath + '"', 'Creating starter configuration');
-
   if WizardIsTaskSelected('installservice') then
   begin
     if WizardIsTaskSelected('service_start') then
@@ -194,7 +198,11 @@ begin
     else
       StartFlag := ' --no-start';
 
-    RunPostInstallAction(ExePath, 'service install --config "' + ConfigPath + '"' + StartFlag, 'Installing LLMesh Windows Service');
+    RunPostInstallAction(ExePath, 'service install --config "' + ConfigPath + '"' + StartFlag, 'Installing LLMesh Windows Service', True);
+  end
+  else if WizardIsTaskSelected('initconfig') then
+  begin
+    RunPostInstallAction(ExePath, 'init', 'Creating starter configuration', False);
   end;
 end;
 

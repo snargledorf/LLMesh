@@ -3,6 +3,7 @@ using LLMesh.Config;
 using LLMesh.Discovery;
 using LLMesh.Models;
 using LLMesh.Routing;
+using LLMesh.Services;
 using LLMesh.Sidecar;
 using Spectre.Console;
 
@@ -13,12 +14,15 @@ public sealed class LLMeshWorkerService(
     bool openBrowser,
     IAnsiConsole? console,
     ILoggerFactory loggerFactory,
-    ILogger<LLMeshWorkerService> logger) : BackgroundService
+    ILogger<LLMeshWorkerService> logger,
+    string? pidFilePath = null) : BackgroundService
 {
     public bool HasFaulted { get; private set; }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (!string.IsNullOrWhiteSpace(pidFilePath))
+            DaemonPidStore.WriteCurrentProcess(pidFilePath);
         string controlToken = RandomNumberGenerator.GetHexString(64);
         string inboundToken = RandomNumberGenerator.GetHexString(64);
 
@@ -56,7 +60,8 @@ public sealed class LLMeshWorkerService(
             config.GatewayPort,
             catalog,
             proxyService,
-            sidecarClient: sidecarClient);
+            sidecarClient: sidecarClient,
+            capturedAuthUrlProvider: sidecarManager.GetCapturedAuthUrl);
         await using WebApplication inboundApp = LLMeshHostBuilder.BuildInboundMeshApp(
             config.MeshPort,
             catalog,
@@ -132,6 +137,8 @@ public sealed class LLMeshWorkerService(
             await discoveryService.StopAsync(shutdownCts.Token);
             await gatewayApp.StopAsync(shutdownCts.Token);
             await inboundApp.StopAsync(shutdownCts.Token);
+            if (!string.IsNullOrWhiteSpace(pidFilePath))
+                DaemonPidStore.DeleteIfOwnedByCurrentProcess(pidFilePath);
             logger.LogInformation("LLMesh node {Hostname} stopped.", config.Hostname);
         }
     }

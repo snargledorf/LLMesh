@@ -56,7 +56,8 @@ public static class LLMeshHostBuilder
         ModelCatalog catalog,
         StreamingProxyService proxyService,
         LogLevel minimumLogLevel = LogLevel.Information,
-        ISidecarClient? sidecarClient = null)
+        ISidecarClient? sidecarClient = null,
+        Func<string>? capturedAuthUrlProvider = null)
     {
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -84,6 +85,106 @@ public static class LLMeshHostBuilder
             IReadOnlyList<AggregatedModelEntry> models = catalog.GetAggregatedModels();
             MeshOverviewDto overview = DtoMappers.ToMeshOverviewDto(localNode, remoteNodes, models);
             return Results.Ok(overview);
+        });
+
+        app.MapGet("/_llmesh/auth", async (HttpContext context, CancellationToken ct) =>
+        {
+            string? action = context.Request.Headers.TryGetValue(ActionHeader, out StringValues actionValues)
+                ? actionValues.FirstOrDefault()
+                : null;
+
+            if (!string.Equals(action, "auth", StringComparison.Ordinal))
+            {
+                await StreamingProxyService.WriteOpenAiErrorAsync(
+                    context,
+                    StatusCodes.Status403Forbidden,
+                    "Forbidden: missing required X-LLMesh-Action header.",
+                    "invalid_request_error",
+                    "forbidden_action",
+                    ct);
+                return;
+            }
+
+            if (sidecarClient == null)
+            {
+                await StreamingProxyService.WriteOpenAiErrorAsync(
+                    context,
+                    StatusCodes.Status503ServiceUnavailable,
+                    "Tailscale sidecar client is not available.",
+                    "server_error",
+                    "sidecar_unavailable",
+                    ct);
+                return;
+            }
+
+            SidecarStatus status;
+            try
+            {
+                status = await sidecarClient.GetStatusAsync(ct);
+            }
+            catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException)
+            {
+                await StreamingProxyService.WriteOpenAiErrorAsync(
+                    context,
+                    StatusCodes.Status503ServiceUnavailable,
+                    "Tailscale sidecar is still starting.",
+                    "server_error",
+                    "sidecar_starting",
+                    ct);
+                return;
+            }
+
+            string rawAuthUrl = string.IsNullOrWhiteSpace(status.AuthUrl)
+                ? capturedAuthUrlProvider?.Invoke() ?? string.Empty
+                : status.AuthUrl;
+
+            string safeAuthUrl = Sidecar.SidecarProcessManager.TryValidateTailscaleAuthUrl(rawAuthUrl, out Uri? validatedUri)
+                ? validatedUri.AbsoluteUri
+                : string.Empty;
+
+            var dto = new AuthStatusDto
+            {
+                SelfState = status.SelfState,
+                AuthUrl = safeAuthUrl,
+                SelfHostname = status.SelfHostname,
+                SelfTailscaleIp = status.SelfTailscaleIp
+            };
+
+            await Results.Ok(dto).ExecuteAsync(context);
+        });
+
+        app.MapPost("/_llmesh/login", async (HttpContext context, CancellationToken ct) =>
+        {
+            string? action = context.Request.Headers.TryGetValue(ActionHeader, out StringValues actionValues)
+                ? actionValues.FirstOrDefault()
+                : null;
+
+            if (!string.Equals(action, "login", StringComparison.Ordinal))
+            {
+                await StreamingProxyService.WriteOpenAiErrorAsync(
+                    context,
+                    StatusCodes.Status403Forbidden,
+                    "Forbidden: missing required X-LLMesh-Action header.",
+                    "invalid_request_error",
+                    "forbidden_action",
+                    ct);
+                return;
+            }
+
+            if (sidecarClient == null)
+            {
+                await StreamingProxyService.WriteOpenAiErrorAsync(
+                    context,
+                    StatusCodes.Status503ServiceUnavailable,
+                    "Tailscale sidecar client is not available.",
+                    "server_error",
+                    "sidecar_unavailable",
+                    ct);
+                return;
+            }
+
+            await sidecarClient.StartLoginInteractiveAsync(ct);
+            await Results.Ok(new { status = "login_started" }).ExecuteAsync(context);
         });
 
         app.MapPost("/_llmesh/logout", async (HttpContext context, CancellationToken ct) =>

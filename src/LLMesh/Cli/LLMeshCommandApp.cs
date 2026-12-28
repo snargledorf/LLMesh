@@ -36,7 +36,18 @@ public static class LLMeshCommandApp
             config.AddCommand<UpCommand>("up")
                 .WithDescription("Start the tsnet sidecar, discovery, and local OpenAI-compatible /v1 gateway.")
                 .WithExample("up")
+                .WithExample("up", "--daemon")
                 .WithExample("up", "--no-browser", "--mesh-tag", "tag:llmesh");
+
+            config.AddCommand<DownCommand>("down")
+                .WithAlias("stop")
+                .WithDescription("Stop a running LLMesh user daemon started with 'llmesh up --daemon'.")
+                .WithExample("down");
+
+            config.AddCommand<LoginCommand>("login")
+                .WithDescription("Authenticate a running LLMesh daemon or system service with Tailscale.")
+                .WithExample("login")
+                .WithExample("login", "--no-browser");
 
             config.AddCommand<StatusCommand>("status")
                 .WithDescription("Show discovered mesh nodes, connection types, and hosted models.")

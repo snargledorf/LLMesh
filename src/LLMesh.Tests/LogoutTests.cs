@@ -180,6 +180,11 @@ public sealed class LogoutTests
             return Task.FromResult(new SidecarStatus { SelfState = "Running" });
         }
 
+        public Task StartLoginInteractiveAsync(CancellationToken cancellationToken)
+        {
+            return Task.CompletedTask;
+        }
+
         public Task LogoutAsync(CancellationToken cancellationToken)
         {
             LogoutCalled = true;

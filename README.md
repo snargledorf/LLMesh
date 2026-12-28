@@ -53,9 +53,9 @@ LLMesh splits cleanly into two small components:
 
 Run `LLMesh-Setup-<version>-win-x64.exe` (see [Building & Packaging](#building--packaging) to build it from source). The wizard lets you:
 
-- Install to `Program Files\LLMesh`, add `LLMesh` to system `PATH`, and create a starter `%ProgramData%\LLMesh\config.json`.
+- Install to `Program Files\LLMesh`, add `LLMesh` to system `PATH`, and create a starter `config.json`.
 - Optionally install LLMesh as a **Windows Service (SCM)** that starts automatically at boot with automatic restart on failure.
-- Launch `llmesh up` interactively on finish to complete first-time Tailscale browser login.
+- When installing as a service, offers to run `llmesh login` on finish to authenticate the **already-running** service without port or state conflicts; otherwise offers to launch `llmesh up` interactively in user mode.
 
 ### Option 2: Build & Run from Source (Windows)
 
@@ -144,7 +144,9 @@ When only one node hosts a model, it is exposed by its raw ID (e.g., `qwen2.5-co
 | Command | Description |
 | --- | --- |
 | `llmesh init` | Create a starter `config.json` in `%APPDATA%\llmesh` (use `--force` to overwrite). |
-| `llmesh up` | Launch `tsnet-proxy`, handle login, run discovery, and start the `127.0.0.1:11435/v1` gateway. |
+| `llmesh up` | Launch `tsnet-proxy`, handle login, run discovery, and start the `127.0.0.1:11435/v1` gateway. Pass `--daemon` (`-d`) to run detached in the background. |
+| `llmesh down` | Stop a running LLMesh user daemon started with `llmesh up --daemon` (alias: `llmesh stop`). |
+| `llmesh login` | Authenticate a running LLMesh daemon or system service with Tailscale via your browser. |
 | `llmesh status` | Print a table of discovered mesh nodes, connection types (`direct` / `relay`), and hosted models. |
 | `llmesh models` | Print the aggregated model catalog across the entire mesh. |
 | `llmesh logout` | Sign out of Tailscale (revoking the node key via the running daemon or clearing saved state; use `--service` for the system service). |
@@ -163,8 +165,8 @@ LLMesh installs as a real OS service (**Windows Service via SCM**, or **`systemd
 # 1. Install and start the service (creates %ProgramData%\LLMesh\config.json on Windows, /etc/llmesh/config.json on Linux)
 llmesh install
 
-# 2. Authenticate Tailscale once interactively if needed
-llmesh up --config "C:\ProgramData\LLMesh\config.json"
+# 2. Authenticate the running service with Tailscale (no conflict with the service!)
+llmesh login
 
 # 3. Inspect or control the service
 llmesh service status

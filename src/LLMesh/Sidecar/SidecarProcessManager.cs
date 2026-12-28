@@ -308,7 +308,7 @@ public sealed partial class SidecarProcessManager(
             _capturedAuthUrl = validatedUri.AbsoluteUri;
     }
 
-    private string GetCapturedAuthUrl()
+    public string GetCapturedAuthUrl()
     {
         lock (_authLock)
             return _capturedAuthUrl;

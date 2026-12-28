@@ -22,6 +22,8 @@ type fakeInboundClient struct {
 	whoErr       error
 	logoutCalled bool
 	logoutErr    error
+	loginCalled  bool
+	loginErr     error
 }
 
 func (f *fakeInboundClient) Status(context.Context) (*ipnstate.Status, error) {
@@ -31,6 +33,11 @@ func (f *fakeInboundClient) Status(context.Context) (*ipnstate.Status, error) {
 func (f *fakeInboundClient) Logout(context.Context) error {
 	f.logoutCalled = true
 	return f.logoutErr
+}
+
+func (f *fakeInboundClient) StartLoginInteractive(context.Context) error {
+	f.loginCalled = true
+	return f.loginErr
 }
 
 func (f *fakeInboundClient) WhoIs(context.Context, string) (*apitype.WhoIsResponse, error) {
@@ -264,5 +271,31 @@ func TestControlHandler_LogoutRequiresAuthAndCallsLogout(t *testing.T) {
 	}
 	if lastAuthURL != "" {
 		t.Fatalf("expected lastAuthURL to be cleared, got %q", lastAuthURL)
+	}
+}
+
+func TestControlHandler_LoginRequiresAuthAndStartsInteractiveLogin(t *testing.T) {
+	var authMu sync.RWMutex
+	lastAuthURL := ""
+	fc := &fakeInboundClient{status: newTestStatus()}
+	handler := newControlHandler(fc, http.NotFoundHandler(), 11437, 11436, "", "secret-token", &authMu, &lastAuthURL)
+
+	// Missing token must return 401.
+	req := httptest.NewRequest(http.MethodPost, "/login", nil)
+	req.Host = "127.0.0.1:11437"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || fc.loginCalled {
+		t.Fatalf("expected 401 without calling StartLoginInteractive, got %d (called=%v)", rec.Code, fc.loginCalled)
+	}
+
+	// Valid token returns 200 and calls StartLoginInteractive.
+	req = httptest.NewRequest(http.MethodPost, "/login", nil)
+	req.Host = "127.0.0.1:11437"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !fc.loginCalled {
+		t.Fatalf("expected 200 and StartLoginInteractive called, got %d (called=%v)", rec.Code, fc.loginCalled)
 	}
 }

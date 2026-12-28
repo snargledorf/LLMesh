@@ -54,6 +54,7 @@ type statusProvider interface {
 type controlClient interface {
 	statusProvider
 	Logout(ctx context.Context) error
+	StartLoginInteractive(ctx context.Context) error
 }
 
 type inboundClient interface {
@@ -454,6 +455,21 @@ func newControlHandler(
 				return
 			}
 			handlePeers(w, r, lc, meshTag, authMu, lastAuthURL)
+			return
+		}
+
+		if r.Method == http.MethodPost && r.URL.Path == "/login" {
+			if controlToken != "" && !isValidBearerToken(r.Header.Get("Authorization"), controlToken) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="LLMesh"`)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if err := lc.StartLoginInteractive(r.Context()); err != nil {
+				http.Error(w, fmt.Sprintf("login trigger failed: %v", err), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "login_started"})
 			return
 		}
 

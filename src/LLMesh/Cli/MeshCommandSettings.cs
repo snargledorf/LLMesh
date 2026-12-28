@@ -63,6 +63,21 @@ public sealed class UpCommandSettings : MeshCommandSettings
     [CommandOption("--log-file <PATH>")]
     [Description("Write logs to the specified file path.")]
     public string? LogFilePath { get; init; }
+
+    [CommandOption("-d|--daemon")]
+    [Description("Run LLMesh detached in the background as a user daemon without blocking the terminal.")]
+    public bool Daemon { get; init; }
+
+    [CommandOption("--pid-file <PATH>")]
+    [Description("Write the running process ID to the specified file path.")]
+    public string? PidFilePath { get; init; }
+}
+
+public sealed class LoginCommandSettings : MeshCommandSettings
+{
+    [CommandOption("--no-browser")]
+    [Description("Print the Tailscale login URL without opening the default browser.")]
+    public bool NoBrowser { get; init; }
 }
 
 public sealed class LogoutCommandSettings : MeshCommandSettings
