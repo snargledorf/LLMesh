@@ -442,6 +442,7 @@ public sealed class SecurityRegressionTests
             {
                 Ansi = AnsiSupport.No,
                 ColorSystem = ColorSystemSupport.NoColors,
+                Enrichment = new ProfileEnrichment { UseDefaultEnrichers = false },
                 Out = new AnsiConsoleOutput(writer)
             });
             using var httpClient = new HttpClient();
