@@ -99,6 +99,14 @@ public static class OpenAiModelParser
         if (maxContextLength.HasValue)
             return (maxContextLength.Value, false);
 
+        if (item.TryGetProperty("limit", out JsonElement limit) &&
+            limit.ValueKind == JsonValueKind.Object)
+        {
+            int? limitCtx = JsonParsingHelper.TryReadPositiveIntProperty(limit, "context");
+            if (limitCtx.HasValue)
+                return (limitCtx.Value, false);
+        }
+
         int? contextWindow = JsonParsingHelper.TryReadPositiveIntProperty(item, "context_window");
         if (contextWindow.HasValue)
             return (contextWindow.Value, false);
@@ -130,6 +138,24 @@ public static class OpenAiModelParser
         if (item.TryGetProperty("top_provider", out JsonElement topProvider) &&
             topProvider.ValueKind == JsonValueKind.Object)
             return JsonParsingHelper.TryReadPositiveIntProperty(topProvider, "max_completion_tokens");
+
+        if (item.TryGetProperty("limit", out JsonElement limit) &&
+            limit.ValueKind == JsonValueKind.Object)
+        {
+            int? limitOutput = JsonParsingHelper.TryReadPositiveIntProperty(limit, "output");
+            if (limitOutput.HasValue)
+                return limitOutput.Value;
+        }
+
+        if (item.TryGetProperty("meta", out JsonElement meta) &&
+            meta.ValueKind == JsonValueKind.Object &&
+            meta.TryGetProperty("llamaswap", out JsonElement llamaSwap) &&
+            llamaSwap.ValueKind == JsonValueKind.Object)
+        {
+            int? llamaSwapMaxOut = JsonParsingHelper.TryReadPositiveIntProperty(llamaSwap, "max_output_tokens");
+            if (llamaSwapMaxOut.HasValue)
+                return llamaSwapMaxOut.Value;
+        }
 
         return null;
     }

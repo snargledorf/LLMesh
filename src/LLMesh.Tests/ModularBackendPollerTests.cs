@@ -329,6 +329,342 @@ public sealed class ModularBackendPollerTests
         }
     }
 
+    [Fact]
+    public async Task LocalBackendPoller_ExtractsStrataModelsMetadataWithoutExtraProbes()
+    {
+        bool propsHit = false;
+        bool lmStudioHit = false;
+        bool ollamaHit = false;
+
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "strata",
+                        @object = "model",
+                        created = 1735400000L,
+                        owned_by = "strata",
+                        status = new { value = "loaded" },
+                        max_model_len = 131072,
+                        context_length = 131072,
+                        max_context_length = 131072,
+                        limit = new { context = 131072, output = 32768 },
+                        meta = new
+                        {
+                            n_ctx = 131072,
+                            llamaswap = new { max_output_tokens = 32768 }
+                        },
+                        architecture = new
+                        {
+                            input_modalities = new[] { "text", "image" },
+                            output_modalities = new[] { "text" }
+                        },
+                        aliases = new[] { "qwen3-coder" }
+                    },
+                    new
+                    {
+                        id = "qwen3-coder",
+                        @object = "model",
+                        created = 1735400000L,
+                        owned_by = "strata",
+                        alias_of = "strata",
+                        context_length = 131072,
+                        limit = new { context = 131072, output = 32768 },
+                        meta = new
+                        {
+                            n_ctx = 131072,
+                            llamaswap = new { max_output_tokens = 32768 }
+                        },
+                        architecture = new
+                        {
+                            input_modalities = new[] { "text", "image" },
+                            output_modalities = new[] { "text" }
+                        }
+                    }
+                }
+            }));
+
+            app.MapGet("/props", () =>
+            {
+                propsHit = true;
+                return Results.NotFound();
+            });
+            app.MapGet("/api/v1/models", () =>
+            {
+                lmStudioHit = true;
+                return Results.NotFound();
+            });
+            app.MapGet("/api/v0/models", () =>
+            {
+                lmStudioHit = true;
+                return Results.NotFound();
+            });
+            app.MapGet("/api/ps", () =>
+            {
+                ollamaHit = true;
+                return Results.NotFound();
+            });
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLoggerFactory.Instance);
+
+        (List<string> online, List<BackendModel> models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig
+            {
+                Name = "Strata",
+                Type = "strata",
+                BaseUrl = $"{GetServerUrl(mockServer)}/v1",
+                Enabled = true
+            }
+        }, CancellationToken.None);
+
+        Assert.Equal(new[] { "Strata" }, online);
+        Assert.False(propsHit);
+        Assert.False(lmStudioHit);
+        Assert.False(ollamaHit);
+        Assert.Equal(2, models.Count);
+
+        foreach (BackendModel model in models)
+        {
+            Assert.Equal(131072, model.ContextLength);
+            Assert.Equal(32768, model.MaxCompletionTokens);
+            Assert.Equal("text+image->text", model.Modality);
+            Assert.Equal(new[] { "text", "image" }, model.InputModalities);
+            Assert.Equal(new[] { "text" }, model.OutputModalities);
+            Assert.Equal(1735400000L, model.Created);
+        }
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_ExtractsContextAndMaxOutputFromLimitAndLlamaSwapMeta()
+    {
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "limit-only-model",
+                        owned_by = "strata",
+                        limit = new { context = 65536, output = 8192 },
+                        architecture = new
+                        {
+                            input_modalities = new[] { "text" },
+                            output_modalities = new[] { "text" }
+                        }
+                    },
+                    new
+                    {
+                        id = "llamaswap-meta-model",
+                        owned_by = "strata",
+                        meta = new
+                        {
+                            n_ctx = 32768,
+                            llamaswap = new { max_output_tokens = 4096 }
+                        },
+                        architecture = new
+                        {
+                            input_modalities = new[] { "text" },
+                            output_modalities = new[] { "text" }
+                        }
+                    }
+                }
+            }));
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLoggerFactory.Instance);
+
+        (_, List<BackendModel> models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig
+            {
+                Name = "Strata",
+                Type = "strata",
+                BaseUrl = $"{GetServerUrl(mockServer)}/v1",
+                Enabled = true
+            }
+        }, CancellationToken.None);
+
+        BackendModel limitModel = models.Single(m => m.Id == "limit-only-model");
+        Assert.Equal(65536, limitModel.ContextLength);
+        Assert.Equal(8192, limitModel.MaxCompletionTokens);
+
+        BackendModel llamaSwapModel = models.Single(m => m.Id == "llamaswap-meta-model");
+        Assert.Equal(32768, llamaSwapModel.ContextLength);
+        Assert.Equal(4096, llamaSwapModel.MaxCompletionTokens);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_StrataPropsEnrichesMissingMetadataAndSkipsImageGenModel()
+    {
+        bool lmStudioHit = false;
+        bool ollamaHit = false;
+        bool propsHit = false;
+
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "strata-text",
+                        owned_by = "strata"
+                    },
+                    new
+                    {
+                        id = "strata-image-gen",
+                        owned_by = "strata",
+                        architecture = new
+                        {
+                            input_modalities = new[] { "text" },
+                            output_modalities = new[] { "image" }
+                        }
+                    }
+                }
+            }));
+
+            app.MapGet("/props", () =>
+            {
+                propsHit = true;
+                return Results.Json(new
+                {
+                    default_generation_settings = new
+                    {
+                        n_ctx = 131072,
+                        @params = new
+                        {
+                            n_predict = 16384
+                        }
+                    },
+                    modalities = new
+                    {
+                        vision = true
+                    }
+                });
+            });
+            app.MapGet("/api/v1/models", () =>
+            {
+                lmStudioHit = true;
+                return Results.NotFound();
+            });
+            app.MapGet("/api/v0/models", () =>
+            {
+                lmStudioHit = true;
+                return Results.NotFound();
+            });
+            app.MapGet("/api/ps", () =>
+            {
+                ollamaHit = true;
+                return Results.NotFound();
+            });
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLoggerFactory.Instance);
+
+        (_, List<BackendModel> models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig
+            {
+                Name = "Strata",
+                Type = "strata",
+                BaseUrl = $"{GetServerUrl(mockServer)}/v1",
+                Enabled = true
+            }
+        }, CancellationToken.None);
+
+        Assert.True(propsHit);
+        Assert.False(lmStudioHit);
+        Assert.False(ollamaHit);
+
+        BackendModel textModel = models.Single(m => m.Id == "strata-text");
+        Assert.Equal(131072, textModel.ContextLength);
+        Assert.Equal(16384, textModel.MaxCompletionTokens);
+        Assert.Equal("text+image->text", textModel.Modality);
+        Assert.Equal(new[] { "text", "image" }, textModel.InputModalities);
+        Assert.Equal(new[] { "text" }, textModel.OutputModalities);
+
+        BackendModel imageModel = models.Single(m => m.Id == "strata-image-gen");
+        Assert.Null(imageModel.ContextLength);
+        Assert.Null(imageModel.MaxCompletionTokens);
+        Assert.Equal("text->image", imageModel.Modality);
+        Assert.Equal(new[] { "text" }, imageModel.InputModalities);
+        Assert.Equal(new[] { "image" }, imageModel.OutputModalities);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_StrataPropsIgnoresUnlimitedNegativeNPredict()
+    {
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "strata-unlimited",
+                        owned_by = "strata"
+                    }
+                }
+            }));
+
+            app.MapGet("/props", () => Results.Json(new
+            {
+                default_generation_settings = new
+                {
+                    n_ctx = 65536,
+                    @params = new
+                    {
+                        n_predict = -1
+                    }
+                },
+                modalities = new
+                {
+                    vision = false
+                }
+            }));
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLoggerFactory.Instance);
+
+        (_, List<BackendModel> models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig
+            {
+                Name = "Strata",
+                Type = "strata",
+                BaseUrl = $"{GetServerUrl(mockServer)}/v1",
+                Enabled = true
+            }
+        }, CancellationToken.None);
+
+        BackendModel model = Assert.Single(models);
+        Assert.Equal(65536, model.ContextLength);
+        Assert.Null(model.MaxCompletionTokens);
+        Assert.Equal("text->text", model.Modality);
+    }
+
     private static WebApplication CreateMockApp(Action<WebApplication> configure)
     {
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
