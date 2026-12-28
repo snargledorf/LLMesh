@@ -198,8 +198,10 @@ func TestControlHandler_RejectsConnectAndEnforcesAuthAndHost(t *testing.T) {
 
 func TestInboundHandler_EnforcesWhoIsAndReplacesSidecarToken(t *testing.T) {
 	capturedToken := ""
+	capturedHost := ""
 	downstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedToken = r.Header.Get(sidecarTokenHeader)
+		capturedHost = r.Host
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -210,9 +212,10 @@ func TestInboundHandler_EnforcesWhoIsAndReplacesSidecarToken(t *testing.T) {
 			Node: &tailcfg.Node{User: tailcfg.UserID(999)},
 		},
 	}
-	handler := newInboundHandler(fc, downstream, "", "real-inbound-token")
+	handler := newInboundHandler(fc, downstream, "127.0.0.1:11436", "", "real-inbound-token")
 
 	req := httptest.NewRequest(http.MethodGet, "/_llmesh/status", nil)
+	req.Host = "100.64.0.2:11436"
 	req.RemoteAddr = "100.64.0.3:54321"
 	req.Header.Set(sidecarTokenHeader, "spoofed")
 	rec := httptest.NewRecorder()
@@ -221,7 +224,7 @@ func TestInboundHandler_EnforcesWhoIsAndReplacesSidecarToken(t *testing.T) {
 		t.Fatalf("expected 403 for unauthorized inbound caller, got %d", rec.Code)
 	}
 
-	// Authorized user succeeds and spoofed header is overwritten with real token.
+	// Authorized user succeeds, Host is rewritten to loopback target, and spoofed token is replaced.
 	fc.who = &apitype.WhoIsResponse{
 		Node: &tailcfg.Node{User: tailcfg.UserID(100)},
 	}
@@ -232,6 +235,9 @@ func TestInboundHandler_EnforcesWhoIsAndReplacesSidecarToken(t *testing.T) {
 	}
 	if capturedToken != "real-inbound-token" {
 		t.Fatalf("expected %q, got %q", "real-inbound-token", capturedToken)
+	}
+	if capturedHost != "127.0.0.1:11436" {
+		t.Fatalf("expected Host rewritten to %q, got %q", "127.0.0.1:11436", capturedHost)
 	}
 }
 

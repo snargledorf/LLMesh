@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using LLMesh.Discovery;
@@ -45,10 +46,26 @@ public static class LLMeshHostBuilder
             PooledConnectionLifetime = TimeSpan.FromMinutes(5)
         };
 
-        return new HttpClient(handler)
+        HttpMessageHandler messageHandler = string.IsNullOrEmpty(controlToken)
+            ? handler
+            : new PreemptiveProxyAuthHandler(controlToken, handler);
+
+        return new HttpClient(messageHandler)
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
+    }
+
+    private sealed class PreemptiveProxyAuthHandler(string controlToken, HttpMessageHandler innerHandler)
+        : DelegatingHandler(innerHandler)
+    {
+        private readonly string _basicValue = Convert.ToBase64String(Encoding.UTF8.GetBytes($"llmesh:{controlToken}"));
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            request.Headers.ProxyAuthorization = new AuthenticationHeaderValue("Basic", _basicValue);
+            return base.SendAsync(request, cancellationToken);
+        }
     }
 
     public static WebApplication BuildGatewayApp(

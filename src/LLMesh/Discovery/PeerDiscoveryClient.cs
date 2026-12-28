@@ -57,7 +57,7 @@ public sealed class PeerDiscoveryClient(
             using HttpResponseMessage response = await proxiedHttpClient.GetAsync(statusUrl, timeoutCts.Token);
             if (!response.IsSuccessStatusCode)
             {
-                logger.LogDebug("Peer {Host} returned HTTP {StatusCode} on /_llmesh/status", peer.Hostname, response.StatusCode);
+                logger.LogWarning("Peer {Host} ({Url}) returned HTTP {StatusCode} on /_llmesh/status", peer.Hostname, statusUrl, (int)response.StatusCode);
                 return null;
             }
 

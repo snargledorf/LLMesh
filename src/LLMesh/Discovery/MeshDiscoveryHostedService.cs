@@ -12,6 +12,8 @@ public sealed class MeshDiscoveryHostedService(
     PeerDiscoveryClient peerDiscoveryClient,
     ILogger<MeshDiscoveryHostedService> logger) : BackgroundService
 {
+    private int _lastRemotePeerCount = -1;
+    private int _lastTailnetPeerCount = -1;
     public async Task RefreshOnceAsync(CancellationToken cancellationToken)
     {
         try
@@ -53,6 +55,17 @@ public sealed class MeshDiscoveryHostedService(
             List<NodeStatus> remoteNodes =
                 await peerDiscoveryClient.PollPeersAsync(sidecarStatus.Peers, cancellationToken);
             catalog.UpdateRemoteNodes(remoteNodes);
+
+            int tailnetOnlineCount = sidecarStatus.Peers.Count(p => p.IsOnline);
+            if (remoteNodes.Count != _lastRemotePeerCount || tailnetOnlineCount != _lastTailnetPeerCount)
+            {
+                _lastRemotePeerCount = remoteNodes.Count;
+                _lastTailnetPeerCount = tailnetOnlineCount;
+                logger.LogInformation(
+                    "Mesh discovery: {RemoteCount} LLMesh peer(s) online (out of {TailnetCount} online tailnet peer(s)).",
+                    remoteNodes.Count,
+                    tailnetOnlineCount);
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

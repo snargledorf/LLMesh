@@ -293,9 +293,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	inboundProxy := httputil.NewSingleHostReverseProxy(targetURL)
-	inboundProxy.FlushInterval = -1
-	inboundProxy.Transport = &http.Transport{DisableCompression: true}
+	inboundProxy := &httputil.ReverseProxy{
+		FlushInterval: -1,
+		Transport:     &http.Transport{DisableCompression: true},
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(targetURL)
+		},
+	}
 
 	outboundProxy := &httputil.ReverseProxy{
 		FlushInterval: -1,
@@ -303,15 +307,15 @@ func main() {
 			DialContext:        srv.Dial,
 			DisableCompression: true,
 		},
-		Director: func(req *http.Request) {
-			req.RequestURI = ""
-			req.Header.Del("Proxy-Authorization")
-			if req.URL.Scheme == "" {
-				req.URL.Scheme = "http"
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = pr.In.URL.Scheme
+			if pr.Out.URL.Scheme == "" {
+				pr.Out.URL.Scheme = "http"
 			}
-			if req.Host == "" {
-				req.Host = req.URL.Host
-			}
+			pr.Out.URL.Host = pr.In.URL.Host
+			pr.Out.Host = pr.In.URL.Host
+			pr.Out.RequestURI = ""
+			pr.Out.Header.Del("Proxy-Authorization")
 		},
 	}
 
@@ -342,7 +346,7 @@ func main() {
 	}
 
 	inboundServer := &http.Server{
-		Handler:           newInboundHandler(lc, inboundProxy, *meshTag, inboundToken),
+		Handler:           newInboundHandler(lc, inboundProxy, targetURL.Host, *meshTag, inboundToken),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -498,6 +502,7 @@ func newControlHandler(
 func newInboundHandler(
 	lc inboundClient,
 	inboundProxy http.Handler,
+	targetHost string,
 	meshTag string,
 	inboundToken string,
 ) http.Handler {
@@ -519,6 +524,7 @@ func newInboundHandler(
 			return
 		}
 
+		r.Host = targetHost
 		r.Header.Del(sidecarTokenHeader)
 		if inboundToken != "" {
 			r.Header.Set(sidecarTokenHeader, inboundToken)

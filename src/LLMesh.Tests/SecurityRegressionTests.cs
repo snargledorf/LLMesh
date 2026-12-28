@@ -294,6 +294,141 @@ public sealed class SecurityRegressionTests
     }
 
     [Fact]
+    public async Task EndToEnd_ProxiedPeerDiscoveryAndInference_SucceedsThroughAuthenticatedProxy()
+    {
+        const string controlToken = "ctrl-tok";
+        const string inboundToken = "inbound-tok";
+        string expectedProxyAuth = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"llmesh:{controlToken}"));
+        bool proxyAuthPresentOnFirstCall = false;
+
+        // 1. Mock remote node's local LLM backend.
+        await using WebApplication mockBackend = CreateTestApp(app =>
+        {
+            app.MapPost("/v1/chat/completions", () => Results.Json(new
+            {
+                id = "chatcmpl-remote",
+                choices = new[] { new { message = new { role = "assistant", content = "hello from remote" } } }
+            }));
+        });
+        await mockBackend.StartAsync();
+        string backendUrl = GetServerUrl(mockBackend);
+
+        // 2. Remote node's real InboundMeshApp requiring X-LLMesh-Sidecar-Token and loopback Host.
+        var remoteCatalog = new ModelCatalog("remote-gpu");
+        remoteCatalog.UpdateLocalNode(new NodeStatus
+        {
+            Hostname = "remote-gpu",
+            IsLocal = true,
+            IsOnline = true,
+            OnlineBackends = new List<string> { "Mock" },
+            LocalModels = new List<BackendModel>
+            {
+                new BackendModel { Id = "remote-model", BackendName = "Mock", BackendBaseUrl = $"{backendUrl}/v1" }
+            },
+            ModelIds = new List<string> { "remote-model" }
+        });
+
+        using HttpClient directClient = LLMeshHostBuilder.CreateDirectHttpClient();
+        using ILoggerFactory loggerFactory = LoggerFactory.Create(_ => { });
+        var proxyService = new StreamingProxyService(
+            directClient,
+            directClient,
+            loggerFactory.CreateLogger<StreamingProxyService>());
+
+        await using WebApplication remoteInbound = LLMeshHostBuilder.BuildInboundMeshApp(
+            0,
+            remoteCatalog,
+            proxyService,
+            LogLevel.Warning,
+            requiredInboundToken: inboundToken);
+        await remoteInbound.StartAsync();
+        int inboundPort = new Uri(GetServerUrl(remoteInbound)).Port;
+
+        // 3. Mock tsnet-proxy requiring preemptive Proxy-Authorization, rewriting Host to 127.0.0.1:<inboundPort>, and injecting X-LLMesh-Sidecar-Token.
+        await using WebApplication mockProxy = CreateTestApp(app =>
+        {
+            app.Run(async (HttpContext ctx) =>
+            {
+                string? auth = ctx.Request.Headers["Proxy-Authorization"].FirstOrDefault();
+                if (!string.Equals(auth, expectedProxyAuth, StringComparison.Ordinal))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status407ProxyAuthenticationRequired;
+                    return;
+                }
+
+                proxyAuthPresentOnFirstCall = true;
+                string forwardUrl = $"http://127.0.0.1:{inboundPort}{ctx.Request.Path}{ctx.Request.QueryString}";
+                using var forwardReq = new HttpRequestMessage(new HttpMethod(ctx.Request.Method), forwardUrl);
+                forwardReq.Headers.Add(LLMeshHostBuilder.SidecarTokenHeader, inboundToken);
+
+                if (HttpMethods.IsPost(ctx.Request.Method))
+                {
+                    using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+                    string body = await reader.ReadToEndAsync();
+                    forwardReq.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                }
+
+                using HttpResponseMessage forwardResp = await directClient.SendAsync(forwardReq);
+                ctx.Response.StatusCode = (int)forwardResp.StatusCode;
+                ctx.Response.ContentType = forwardResp.Content.Headers.ContentType?.ToString() ?? "application/json";
+                await forwardResp.Content.CopyToAsync(ctx.Response.Body);
+            });
+        });
+        await mockProxy.StartAsync();
+        int proxyPort = new Uri(GetServerUrl(mockProxy)).Port;
+
+        // 4. Local node discovers remote peer and proxies chat completion through authenticated proxy.
+        using HttpClient proxiedClient = LLMeshHostBuilder.CreateProxiedHttpClient(proxyPort, controlToken);
+        var discoveryClient = new PeerDiscoveryClient(
+            proxiedClient,
+            inboundPort,
+            loggerFactory.CreateLogger<PeerDiscoveryClient>());
+
+        List<NodeStatus> discovered = await discoveryClient.PollPeersAsync(new List<MeshPeer>
+        {
+            new MeshPeer
+            {
+                Hostname = "remote-gpu",
+                DnsName = "remote-gpu.tailnet.ts.net",
+                TailscaleIp = "127.0.0.1",
+                IsOnline = true,
+                ConnectionType = "direct"
+            }
+        }, CancellationToken.None);
+
+        Assert.True(proxyAuthPresentOnFirstCall);
+        Assert.Single(discovered);
+        Assert.Equal("remote-gpu", discovered[0].Hostname);
+        Assert.Contains("remote-model", discovered[0].ModelIds);
+
+        var localCatalog = new ModelCatalog("local-pc");
+        localCatalog.UpdateRemoteNodes(discovered);
+        var localProxyService = new StreamingProxyService(
+            directClient,
+            proxiedClient,
+            loggerFactory.CreateLogger<StreamingProxyService>());
+
+        await using WebApplication localGateway = LLMeshHostBuilder.BuildGatewayApp(
+            0,
+            localCatalog,
+            localProxyService,
+            LogLevel.Warning);
+        await localGateway.StartAsync();
+        string gatewayUrl = GetServerUrl(localGateway);
+
+        using var caller = new HttpClient();
+        using var reqContent = new StringContent(
+            "{\"model\":\"remote-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            Encoding.UTF8,
+            "application/json");
+        using HttpResponseMessage chatResp = await caller.PostAsync($"{gatewayUrl}/v1/chat/completions", reqContent);
+        string chatBody = await chatResp.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.OK, chatResp.StatusCode);
+        Assert.Contains("hello from remote", chatBody);
+    }
+
+    [Fact]
     public void ServiceInstallCommand_SystemScope_UsesSystemConfigDirectory()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), $"llmesh-sys-{Guid.NewGuid():N}");
