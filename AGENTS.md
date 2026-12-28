@@ -18,7 +18,7 @@ LLMesh/
 ├── .github/workflows/
 │   ├── ci.yml                    # PR/push CI matrix (windows-latest & ubuntu-latest)
 │   ├── build-release-assets.yml  # Reusable release asset builder
-│   ├── canary.yml                # Rolling canary pre-release on pushes to main
+│   ├── canary.yml                # Versioned canary pre-releases on pushes to main
 │   └── release.yml               # Tag-triggered release publisher
 └── src/
     ├── tsnet-proxy/              # Go userspace Tailscale sidecar (main.go, main_test.go, build-sidecar.ps1)
@@ -57,7 +57,7 @@ LLMesh/
   ```
 - **Merge via Pull Request** after CI passes on both Windows and Linux.
 - **Branch side effects to be aware of**:
-  - Pushes/merges to `main` automatically trigger `.github/workflows/canary.yml` and republish the rolling `canary` pre-release tag.
+  - Pushes/merges to `main` automatically trigger `.github/workflows/canary.yml` and publish a new separate `canary-<run>-<sha>` pre-release.
   - Version tags matching `v[0-9]+.[0-9]+.[0-9]+*` trigger `.github/workflows/release.yml`.
 
 ---

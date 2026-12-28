@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: canary-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   prepare:
@@ -19,6 +19,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository tags
         uses: actions/checkout@v7
@@ -42,10 +43,12 @@ jobs:
 
           short_sha="${GITHUB_SHA:0:7}"
           version="${base_version}-canary.${GITHUB_RUN_NUMBER}.${short_sha}"
+          tag="canary-${GITHUB_RUN_NUMBER}-${short_sha}"
 
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
-          echo "Resolved canary version: $version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Resolved canary version: $version (tag: $tag)"
 
   build:
     name: Build canary assets
@@ -63,12 +66,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout repository
-        if: github.ref == 'refs/heads/main'
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-
       - name: Download built canary assets
         uses: actions/download-artifact@v8
         with:
@@ -90,24 +87,12 @@ jobs:
           path: dist/*
           retention-days: 14
 
-      - name: Replace rolling canary release and tag
-        if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_SHA: ${{ github.sha }}
-        run: |
-          if gh release view canary >/dev/null 2>&1; then
-            gh release delete canary --yes
-          fi
-
-          git tag -f canary "$GITHUB_SHA"
-          git push --force origin refs/tags/canary
-
       - name: Publish Canary GitHub Pre-release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: canary
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: Canary (${{ needs.prepare.outputs.version }})
           prerelease: true
           make_latest: false
@@ -117,5 +102,6 @@ jobs:
             > **Warning:** This is an automated **Canary** (unstable pre-release) build created from a merge to `main`. It may contain incomplete features or bugs. For stable releases, use the latest versioned release instead.
 
             - **Version:** `${{ needs.prepare.outputs.version }}`
+            - **Tag:** `${{ needs.prepare.outputs.tag }}`
             - **Commit:** `${{ github.sha }}`
             - **Workflow Run:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
