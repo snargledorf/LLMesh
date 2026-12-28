@@ -4,6 +4,7 @@
 [![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Tailscale tsnet](https://img.shields.io/badge/Tailscale-tsnet-242424?logo=tailscale&logoColor=white)](https://tailscale.com/kb/1244/tsnet)
 [![Platform](https://img.shields.io/badge/Platform-Cross--Platform-0078D4)](#quick-start)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **LLMesh** is a cross-platform multi-node local LLM mesh utility inspired by **LM Link**. Share local OpenAI-compatible inference servers (**LM Studio**, **Ollama**, **`llama.cpp`**, etc.) across all your PCs over a private Tailscale network — with **no Docker, no WSL, no router port forwarding, no admin privileges, and no system-level VPN installation**.
 
@@ -329,3 +330,9 @@ LLMesh/
 - **Account / ACL tag scoping** — by default only online peers on the same Tailscale account are returned; set `meshTag` (e.g., `tag:llmesh`) to restrict discovery to tagged nodes.
 - **No inbound mesh relay loops** — inbound `/v1/*` requests arriving on port `11436` resolve strictly against the local node's hosted models and never proxy back out to the mesh.
 - **Backend API keys stay local** — optional `apiKey` values in `config.json` are attached only when calling that node's local backend and are never exposed via `/_llmesh/status` or forwarded to remote peers.
+
+---
+
+## License
+
+LLMesh is licensed under the [MIT License](LICENSE).
