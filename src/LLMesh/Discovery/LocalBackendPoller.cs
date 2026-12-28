@@ -10,8 +10,8 @@ namespace LLMesh.Discovery;
 
 public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBackendPoller> logger)
 {
-    private readonly ConcurrentDictionary<string, int?> _staticContextCache =
-        new ConcurrentDictionary<string, int?>(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, OllamaShowMetadata> _staticOllamaInfoCache =
+        new ConcurrentDictionary<string, OllamaShowMetadata>(StringComparer.OrdinalIgnoreCase);
 
     public async Task<(List<string> OnlineBackends, List<BackendModel> Models)> PollAsync(
         IReadOnlyList<BackendConfig> backends,
@@ -75,7 +75,7 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
             using JsonDocument document = await JsonDocument.ParseAsync(stream, cancellationToken: timeoutCts.Token);
 
             List<ParsedModelEntry> parsedModels = ParseModelsPayload(document.RootElement, backend, baseUrl);
-            await EnrichContextLengthsAsync(parsedModels, backend, baseUrl, cancellationToken);
+            await EnrichModelMetadataAsync(parsedModels, backend, baseUrl, cancellationToken);
 
             List<BackendModel> models = parsedModels.Select(p => p.Model).ToList();
             return (true, backend.Name, models);
@@ -128,30 +128,37 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
             string? ownedBy = TryReadNonEmptyString(item, "owned_by");
             (int? contextLength, bool onlyTrainContext) = ExtractContextLength(item);
             int? maxCompletionTokens = ExtractMaxCompletionTokens(item);
+            ModalityInfo? modality = ExtractModality(item);
+
+            var model = new BackendModel
+            {
+                Id = id,
+                Name = name,
+                Description = description,
+                BackendName = backend.Name,
+                BackendBaseUrl = baseUrl,
+                ApiKey = backend.ApiKey,
+                Created = created,
+                ContextLength = contextLength,
+                MaxCompletionTokens = maxCompletionTokens
+            };
+
+            if (modality != null)
+                ApplyModality(model, modality);
 
             entries.Add(new ParsedModelEntry
             {
-                Model = new BackendModel
-                {
-                    Id = id,
-                    Name = name,
-                    Description = description,
-                    BackendName = backend.Name,
-                    BackendBaseUrl = baseUrl,
-                    ApiKey = backend.ApiKey,
-                    Created = created,
-                    ContextLength = contextLength,
-                    MaxCompletionTokens = maxCompletionTokens
-                },
+                Model = model,
                 OwnedBy = ownedBy,
-                OnlyTrainContext = onlyTrainContext
+                OnlyTrainContext = onlyTrainContext,
+                HasModality = modality != null
             });
         }
 
         return entries;
     }
 
-    private async Task EnrichContextLengthsAsync(
+    private async Task EnrichModelMetadataAsync(
         List<ParsedModelEntry> parsedModels,
         BackendConfig backend,
         string baseUrl,
@@ -160,11 +167,11 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
         if (parsedModels.Count == 0 || !TryGetNativeRootUrl(baseUrl, out string rootUrl))
             return;
 
-        bool needsEnrichment = parsedModels.Any(p => !p.Model.ContextLength.HasValue || p.OnlyTrainContext);
+        bool needsEnrichment = parsedModels.Any(p => !p.Model.ContextLength.HasValue || p.OnlyTrainContext || !p.HasModality);
         if (!needsEnrichment)
             return;
 
-        if (parsedModels.Any(p => !p.Model.ContextLength.HasValue))
+        if (parsedModels.Any(p => !p.Model.ContextLength.HasValue || !p.HasModality))
             await TryEnrichFromLmStudioAsync(parsedModels, rootUrl, backend.ApiKey, cancellationToken);
 
         bool looksLikeLlamaCpp =
@@ -173,18 +180,21 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
             backend.Name.Contains("llama.cpp", StringComparison.OrdinalIgnoreCase) ||
             backend.Name.Contains("llama-server", StringComparison.OrdinalIgnoreCase);
 
-        if (looksLikeLlamaCpp && parsedModels.Any(p => !p.Model.ContextLength.HasValue || p.OnlyTrainContext))
+        if (looksLikeLlamaCpp && parsedModels.Any(p => !p.Model.ContextLength.HasValue || p.OnlyTrainContext || !p.HasModality))
             await TryEnrichFromLlamaCppPropsAsync(parsedModels, rootUrl, backend.ApiKey, cancellationToken);
 
-        if (parsedModels.Any(p => !p.Model.ContextLength.HasValue))
+        if (parsedModels.Any(p => !p.Model.ContextLength.HasValue || !p.HasModality))
         {
-            bool ollamaConfirmed = await TryEnrichFromOllamaPsAsync(parsedModels, rootUrl, backend.ApiKey, cancellationToken);
+            bool ollamaConfirmed = false;
+            if (parsedModels.Any(p => !p.Model.ContextLength.HasValue))
+                ollamaConfirmed = await TryEnrichFromOllamaPsAsync(parsedModels, rootUrl, backend.ApiKey, cancellationToken);
+
             bool looksLikeOllama =
                 ollamaConfirmed ||
                 parsedModels.Any(p => string.Equals(p.OwnedBy, "library", StringComparison.OrdinalIgnoreCase)) ||
                 backend.Name.Contains("ollama", StringComparison.OrdinalIgnoreCase);
 
-            if (looksLikeOllama && parsedModels.Any(p => !p.Model.ContextLength.HasValue))
+            if (looksLikeOllama && parsedModels.Any(p => !p.Model.ContextLength.HasValue || !p.HasModality))
                 await TryEnrichFromOllamaShowAsync(parsedModels, rootUrl, backend.ApiKey, cancellationToken);
         }
     }
@@ -197,12 +207,23 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
     {
         try
         {
-            using JsonDocument? doc = await GetJsonAsync($"{rootUrl}/api/v0/models", apiKey, cancellationToken);
-            if (doc == null || !doc.RootElement.TryGetProperty("data", out JsonElement dataElement) || dataElement.ValueKind != JsonValueKind.Array)
+            using JsonDocument? doc = await GetJsonAsync($"{rootUrl}/api/v0/models", apiKey, cancellationToken)
+                ?? await GetJsonAsync($"{rootUrl}/api/v1/models", apiKey, cancellationToken);
+            if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object)
+                return;
+
+            JsonElement listElement = default;
+            bool foundList = doc.RootElement.TryGetProperty("data", out listElement) && listElement.ValueKind == JsonValueKind.Array;
+            if (!foundList)
+                foundList = doc.RootElement.TryGetProperty("models", out listElement) && listElement.ValueKind == JsonValueKind.Array;
+
+            if (!foundList)
                 return;
 
             var contextById = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (JsonElement item in dataElement.EnumerateArray())
+            var modalityById = new Dictionary<string, ModalityInfo>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (JsonElement item in listElement.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object)
                     continue;
@@ -216,6 +237,10 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
 
                 if (ctx.HasValue)
                     contextById[id] = ctx.Value;
+
+                ModalityInfo? modality = ExtractModality(item);
+                if (modality != null)
+                    modalityById[id] = modality;
             }
 
             foreach (ParsedModelEntry entry in parsedModels)
@@ -224,6 +249,12 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
                 {
                     entry.Model.ContextLength = ctx;
                     entry.OnlyTrainContext = false;
+                }
+
+                if (!entry.HasModality && modalityById.TryGetValue(entry.Model.Id, out ModalityInfo? modality))
+                {
+                    ApplyModality(entry.Model, modality);
+                    entry.HasModality = true;
                 }
             }
         }
@@ -249,20 +280,28 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
             if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object)
                 return;
 
-            if (!doc.RootElement.TryGetProperty("default_generation_settings", out JsonElement settings) ||
-                settings.ValueKind != JsonValueKind.Object)
-                return;
+            int? activeCtx = null;
+            if (doc.RootElement.TryGetProperty("default_generation_settings", out JsonElement settings) &&
+                settings.ValueKind == JsonValueKind.Object)
+                activeCtx = TryReadPositiveIntProperty(settings, "n_ctx");
 
-            int? activeCtx = TryReadPositiveIntProperty(settings, "n_ctx");
-            if (!activeCtx.HasValue)
-                return;
+            ModalityInfo? propsModality = null;
+            if (doc.RootElement.TryGetProperty("modalities", out JsonElement modalitiesElement) &&
+                modalitiesElement.ValueKind == JsonValueKind.Object)
+                propsModality = ParseModalityFlagsObject(modalitiesElement);
 
             foreach (ParsedModelEntry entry in parsedModels)
             {
-                if (!entry.Model.ContextLength.HasValue || entry.OnlyTrainContext)
+                if (activeCtx.HasValue && (!entry.Model.ContextLength.HasValue || entry.OnlyTrainContext))
                 {
                     entry.Model.ContextLength = activeCtx.Value;
                     entry.OnlyTrainContext = false;
+                }
+
+                if (propsModality != null && !entry.HasModality)
+                {
+                    ApplyModality(entry.Model, propsModality);
+                    entry.HasModality = true;
                 }
             }
         }
@@ -335,7 +374,7 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
         CancellationToken cancellationToken)
     {
         List<ParsedModelEntry> targets = parsedModels
-            .Where(p => !p.Model.ContextLength.HasValue)
+            .Where(p => !p.Model.ContextLength.HasValue || !p.HasModality)
             .ToList();
 
         if (targets.Count == 0)
@@ -352,11 +391,9 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
                 try
                 {
                     string cacheKey = $"{rootUrl}|{entry.Model.Id}";
-                    if (_staticContextCache.TryGetValue(cacheKey, out int? cachedCtx))
+                    if (_staticOllamaInfoCache.TryGetValue(cacheKey, out OllamaShowMetadata? cachedInfo))
                     {
-                        if (cachedCtx.HasValue)
-                            entry.Model.ContextLength = cachedCtx.Value;
-
+                        ApplyOllamaMetadata(entry, cachedInfo);
                         return;
                     }
 
@@ -377,13 +414,17 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
                     await using Stream stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token);
                     using JsonDocument doc = await JsonDocument.ParseAsync(stream, cancellationToken: timeoutCts.Token);
                     int? parsedCtx = ParseOllamaShowContextLength(doc.RootElement);
-                    _staticContextCache[cacheKey] = parsedCtx;
+                    ModalityInfo? parsedModality = ParseOllamaShowModality(doc.RootElement);
 
-                    if (parsedCtx.HasValue)
+                    var info = new OllamaShowMetadata
                     {
-                        entry.Model.ContextLength = parsedCtx.Value;
-                        entry.OnlyTrainContext = false;
-                    }
+                        ContextLength = parsedCtx,
+                        Modality = parsedModality?.Modality,
+                        InputModalities = parsedModality?.InputModalities,
+                        OutputModalities = parsedModality?.OutputModalities
+                    };
+                    _staticOllamaInfoCache[cacheKey] = info;
+                    ApplyOllamaMetadata(entry, info);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -401,6 +442,30 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
         }
 
         await Task.WhenAll(tasks);
+    }
+
+    private static void ApplyOllamaMetadata(ParsedModelEntry entry, OllamaShowMetadata info)
+    {
+        if (!entry.Model.ContextLength.HasValue && info.ContextLength.HasValue)
+        {
+            entry.Model.ContextLength = info.ContextLength.Value;
+            entry.OnlyTrainContext = false;
+        }
+
+        if (!entry.HasModality && !string.IsNullOrWhiteSpace(info.Modality))
+        {
+            entry.Model.Modality = info.Modality;
+            entry.Model.InputModalities = info.InputModalities != null ? new List<string>(info.InputModalities) : null;
+            entry.Model.OutputModalities = info.OutputModalities != null ? new List<string>(info.OutputModalities) : null;
+            entry.HasModality = true;
+        }
+    }
+
+    private static void ApplyModality(BackendModel model, ModalityInfo modality)
+    {
+        model.Modality = modality.Modality;
+        model.InputModalities = new List<string>(modality.InputModalities);
+        model.OutputModalities = new List<string>(modality.OutputModalities);
     }
 
     private async Task<JsonDocument?> GetJsonAsync(string url, string? apiKey, CancellationToken cancellationToken)
@@ -479,6 +544,247 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
             return TryReadPositiveIntProperty(topProvider, "max_completion_tokens");
 
         return null;
+    }
+
+    private static ModalityInfo? ExtractModality(JsonElement item)
+    {
+        if (item.TryGetProperty("architecture", out JsonElement architecture) &&
+            architecture.ValueKind == JsonValueKind.Object)
+        {
+            ModalityInfo? fromArch = ParseStructuredModality(architecture);
+            if (fromArch != null)
+                return fromArch;
+        }
+
+        ModalityInfo? fromTopLevel = ParseStructuredModality(item);
+        if (fromTopLevel != null)
+            return fromTopLevel;
+
+        if (item.TryGetProperty("modalities", out JsonElement modalities) &&
+            modalities.ValueKind == JsonValueKind.Object)
+            return ParseModalityFlagsObject(modalities);
+
+        if (item.TryGetProperty("meta", out JsonElement meta) &&
+            meta.ValueKind == JsonValueKind.Object &&
+            meta.TryGetProperty("modalities", out JsonElement metaModalities) &&
+            metaModalities.ValueKind == JsonValueKind.Object)
+            return ParseModalityFlagsObject(metaModalities);
+
+        if (item.TryGetProperty("capabilities", out JsonElement capabilities))
+        {
+            if (capabilities.ValueKind == JsonValueKind.Object)
+                return ParseModalityFlagsObject(capabilities);
+
+            if (capabilities.ValueKind == JsonValueKind.Array)
+                return ParseCapabilitiesArray(capabilities);
+        }
+
+        string? type = TryReadNonEmptyString(item, "type");
+        if (!string.IsNullOrWhiteSpace(type))
+        {
+            if (string.Equals(type, "vlm", StringComparison.OrdinalIgnoreCase))
+                return BuildModalityInfo(new List<string> { "text", "image" }, new List<string> { "text" });
+
+            if (string.Equals(type, "embeddings", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(type, "embedding", StringComparison.OrdinalIgnoreCase))
+                return BuildModalityInfo(new List<string> { "text" }, new List<string> { "embeddings" });
+
+            if (string.Equals(type, "llm", StringComparison.OrdinalIgnoreCase))
+                return BuildModalityInfo(new List<string> { "text" }, new List<string> { "text" });
+        }
+
+        return null;
+    }
+
+    private static ModalityInfo? ParseStructuredModality(JsonElement obj)
+    {
+        List<string>? inputs = TryReadStringArray(obj, "input_modalities");
+        List<string>? outputs = TryReadStringArray(obj, "output_modalities");
+        string? rawModality = TryReadNonEmptyString(obj, "modality");
+
+        if (inputs == null && outputs == null && string.IsNullOrWhiteSpace(rawModality))
+            return null;
+
+        if (!string.IsNullOrWhiteSpace(rawModality) && rawModality.Contains("->", StringComparison.Ordinal))
+        {
+            string[] sides = rawModality.Split("->", 2, StringSplitOptions.TrimEntries);
+            if (inputs == null && sides.Length >= 1)
+                inputs = SplitModalitySide(sides[0]);
+            if (outputs == null && sides.Length >= 2)
+                outputs = SplitModalitySide(sides[1]);
+        }
+
+        List<string> normalizedInputs = NormalizeModalities(inputs, "text");
+        List<string> normalizedOutputs = NormalizeModalities(outputs, "text");
+        string resolvedModality = !string.IsNullOrWhiteSpace(rawModality)
+            ? rawModality.Trim().ToLowerInvariant()
+            : $"{string.Join('+', normalizedInputs)}->{string.Join('+', normalizedOutputs)}";
+
+        return new ModalityInfo
+        {
+            Modality = resolvedModality,
+            InputModalities = normalizedInputs,
+            OutputModalities = normalizedOutputs
+        };
+    }
+
+    private static ModalityInfo ParseModalityFlagsObject(JsonElement obj)
+    {
+        var inputs = new List<string> { "text" };
+        var outputs = new List<string> { "text" };
+
+        if (IsTrueFlag(obj, "vision") || IsTrueFlag(obj, "image"))
+            AddUnique(inputs, "image");
+        if (IsTrueFlag(obj, "audio"))
+            AddUnique(inputs, "audio");
+        if (IsTrueFlag(obj, "video"))
+            AddUnique(inputs, "video");
+        if (IsTrueFlag(obj, "file"))
+            AddUnique(inputs, "file");
+
+        return BuildModalityInfo(inputs, outputs);
+    }
+
+    private static ModalityInfo ParseCapabilitiesArray(JsonElement array)
+    {
+        var inputs = new List<string> { "text" };
+        bool hasCompletion = false;
+        bool hasEmbedding = false;
+
+        foreach (JsonElement item in array.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+                continue;
+
+            string cap = (item.GetString() ?? string.Empty).Trim().ToLowerInvariant();
+            if (cap == "vision" || cap == "image")
+                AddUnique(inputs, "image");
+            else if (cap == "audio")
+                AddUnique(inputs, "audio");
+            else if (cap == "video")
+                AddUnique(inputs, "video");
+            else if (cap == "completion" || cap == "chat")
+                hasCompletion = true;
+            else if (cap == "embedding" || cap == "embeddings")
+                hasEmbedding = true;
+        }
+
+        List<string> outputs = hasEmbedding && !hasCompletion
+            ? new List<string> { "embeddings" }
+            : new List<string> { "text" };
+
+        return BuildModalityInfo(inputs, outputs);
+    }
+
+    private static ModalityInfo? ParseOllamaShowModality(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
+
+        if (root.TryGetProperty("capabilities", out JsonElement capabilities) &&
+            capabilities.ValueKind == JsonValueKind.Array)
+            return ParseCapabilitiesArray(capabilities);
+
+        if (root.TryGetProperty("model_info", out JsonElement modelInfo) &&
+            modelInfo.ValueKind == JsonValueKind.Object)
+        {
+            var inputs = new List<string> { "text" };
+            bool detectedMultimodal = false;
+
+            foreach (JsonProperty property in modelInfo.EnumerateObject())
+            {
+                string key = property.Name.ToLowerInvariant();
+                if (key.Contains(".vision.", StringComparison.Ordinal) ||
+                    key.StartsWith("clip.", StringComparison.Ordinal) ||
+                    key == "projector_type")
+                {
+                    AddUnique(inputs, "image");
+                    detectedMultimodal = true;
+                }
+                else if (key.Contains(".audio.", StringComparison.Ordinal))
+                {
+                    AddUnique(inputs, "audio");
+                    detectedMultimodal = true;
+                }
+            }
+
+            if (detectedMultimodal)
+                return BuildModalityInfo(inputs, new List<string> { "text" });
+
+            return BuildModalityInfo(new List<string> { "text" }, new List<string> { "text" });
+        }
+
+        return null;
+    }
+
+    private static ModalityInfo BuildModalityInfo(List<string> inputs, List<string> outputs)
+    {
+        List<string> normalizedInputs = NormalizeModalities(inputs, "text");
+        List<string> normalizedOutputs = NormalizeModalities(outputs, "text");
+
+        return new ModalityInfo
+        {
+            Modality = $"{string.Join('+', normalizedInputs)}->{string.Join('+', normalizedOutputs)}",
+            InputModalities = normalizedInputs,
+            OutputModalities = normalizedOutputs
+        };
+    }
+
+    private static List<string> SplitModalitySide(string side)
+    {
+        var result = new List<string>();
+        foreach (string token in side.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            AddUnique(result, token.ToLowerInvariant());
+
+        return result;
+    }
+
+    private static List<string> NormalizeModalities(List<string>? values, string fallback)
+    {
+        var normalized = new List<string>();
+        if (values != null)
+        {
+            foreach (string value in values)
+            {
+                if (!string.IsNullOrWhiteSpace(value))
+                    AddUnique(normalized, value.Trim().ToLowerInvariant());
+            }
+        }
+
+        if (normalized.Count == 0)
+            normalized.Add(fallback);
+
+        return normalized;
+    }
+
+    private static void AddUnique(List<string> list, string value)
+    {
+        if (!list.Contains(value, StringComparer.OrdinalIgnoreCase))
+            list.Add(value);
+    }
+
+    private static bool IsTrueFlag(JsonElement obj, string propertyName)
+    {
+        return obj.TryGetProperty(propertyName, out JsonElement prop) && prop.ValueKind == JsonValueKind.True;
+    }
+
+    private static List<string>? TryReadStringArray(JsonElement obj, string propertyName)
+    {
+        if (!obj.TryGetProperty(propertyName, out JsonElement prop) || prop.ValueKind != JsonValueKind.Array)
+            return null;
+
+        var list = new List<string>();
+        foreach (JsonElement item in prop.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String)
+            {
+                string? value = item.GetString();
+                if (!string.IsNullOrWhiteSpace(value))
+                    AddUnique(list, value.Trim().ToLowerInvariant());
+            }
+        }
+
+        return list.Count > 0 ? list : null;
     }
 
     private static int? ParseOllamaShowContextLength(JsonElement root)
@@ -572,10 +878,26 @@ public sealed class LocalBackendPoller(HttpClient httpClient, ILogger<LocalBacke
         return false;
     }
 
+    private sealed class ModalityInfo
+    {
+        public string Modality { get; set; } = string.Empty;
+        public List<string> InputModalities { get; set; } = new List<string>();
+        public List<string> OutputModalities { get; set; } = new List<string>();
+    }
+
+    private sealed class OllamaShowMetadata
+    {
+        public int? ContextLength { get; set; }
+        public string? Modality { get; set; }
+        public List<string>? InputModalities { get; set; }
+        public List<string>? OutputModalities { get; set; }
+    }
+
     private sealed class ParsedModelEntry
     {
         public BackendModel Model { get; set; } = new BackendModel();
         public string? OwnedBy { get; set; }
         public bool OnlyTrainContext { get; set; }
+        public bool HasModality { get; set; }
     }
 }

@@ -307,7 +307,10 @@ public sealed class OpenRouterModelsTests
                     BackendBaseUrl = "http://127.0.0.1:1234/v1",
                     Created = 1715360000L,
                     ContextLength = 128000,
-                    MaxCompletionTokens = 8192
+                    MaxCompletionTokens = 8192,
+                    Modality = "text+image->text",
+                    InputModalities = new List<string> { "text", "image" },
+                    OutputModalities = new List<string> { "text" }
                 },
                 new BackendModel
                 {
@@ -343,7 +346,9 @@ public sealed class OpenRouterModelsTests
         Assert.Equal("workstation", known.GetProperty("owned_by").GetString());
         Assert.Equal("Model with full metadata", known.GetProperty("description").GetString());
         Assert.Equal(128000, known.GetProperty("context_length").GetInt32());
-        Assert.Equal("text->text", known.GetProperty("architecture").GetProperty("modality").GetString());
+        Assert.Equal("text+image->text", known.GetProperty("architecture").GetProperty("modality").GetString());
+        Assert.Equal(new[] { "text", "image" }, known.GetProperty("architecture").GetProperty("input_modalities").EnumerateArray().Select(e => e.GetString()).ToArray());
+        Assert.Equal(new[] { "text" }, known.GetProperty("architecture").GetProperty("output_modalities").EnumerateArray().Select(e => e.GetString()).ToArray());
         Assert.Equal("0", known.GetProperty("pricing").GetProperty("prompt").GetString());
         Assert.Equal(128000, known.GetProperty("top_provider").GetProperty("context_length").GetInt32());
         Assert.Equal(8192, known.GetProperty("top_provider").GetProperty("max_completion_tokens").GetInt32());
@@ -353,6 +358,9 @@ public sealed class OpenRouterModelsTests
         JsonElement unknown = data.EnumerateArray().Single(m => m.GetProperty("id").GetString() == "unknown-ctx");
         Assert.Equal("unknown-ctx", unknown.GetProperty("name").GetString());
         Assert.Equal("Hosted on workstation", unknown.GetProperty("description").GetString());
+        Assert.Equal("text->text", unknown.GetProperty("architecture").GetProperty("modality").GetString());
+        Assert.Equal(new[] { "text" }, unknown.GetProperty("architecture").GetProperty("input_modalities").EnumerateArray().Select(e => e.GetString()).ToArray());
+        Assert.Equal(new[] { "text" }, unknown.GetProperty("architecture").GetProperty("output_modalities").EnumerateArray().Select(e => e.GetString()).ToArray());
         Assert.False(unknown.TryGetProperty("context_length", out _));
         Assert.False(unknown.GetProperty("top_provider").TryGetProperty("context_length", out _));
         Assert.False(unknown.GetProperty("top_provider").TryGetProperty("max_completion_tokens", out _));
@@ -378,6 +386,9 @@ public sealed class OpenRouterModelsTests
                     Created = 1720000000L,
                     ContextLength = 65536,
                     MaxCompletionTokens = 8192,
+                    Modality = "text+image->text",
+                    InputModalities = new List<string> { "text", "image" },
+                    OutputModalities = new List<string> { "text" },
                     BackendName = "Ollama",
                     BackendBaseUrl = "http://127.0.0.1:11434/v1"
                 }
@@ -437,10 +448,13 @@ public sealed class OpenRouterModelsTests
         Assert.Equal(1720000000L, remoteModel.GetProperty("created").GetInt64());
         Assert.Equal(65536, remoteModel.GetProperty("context_length").GetInt32());
         Assert.Equal(8192, remoteModel.GetProperty("top_provider").GetProperty("max_completion_tokens").GetInt32());
+        Assert.Equal("text+image->text", remoteModel.GetProperty("architecture").GetProperty("modality").GetString());
+        Assert.Equal(new[] { "text", "image" }, remoteModel.GetProperty("architecture").GetProperty("input_modalities").EnumerateArray().Select(e => e.GetString()).ToArray());
 
         JsonElement legacyModel = data.EnumerateArray().Single(m => m.GetProperty("id").GetString() == "legacy-model");
         Assert.Equal("legacy-model", legacyModel.GetProperty("name").GetString());
         Assert.False(legacyModel.TryGetProperty("context_length", out _));
+        Assert.Equal("text->text", legacyModel.GetProperty("architecture").GetProperty("modality").GetString());
 
         using var writer = new StringWriter();
         IAnsiConsole console = AnsiConsole.Create(new AnsiConsoleSettings
@@ -449,6 +463,7 @@ public sealed class OpenRouterModelsTests
             ColorSystem = ColorSystemSupport.NoColors,
             Out = new AnsiConsoleOutput(writer)
         });
+        console.Profile.Width = 140;
         CommandApp cliApp = LLMeshCommandApp.Create(console, directClient);
         int exitCode = cliApp.Run(new[] { "models", "--gateway-port", gatewayPort.ToString() });
         string cliOutput = writer.ToString();
@@ -456,6 +471,297 @@ public sealed class OpenRouterModelsTests
         Assert.Equal(0, exitCode);
         Assert.Contains("Context", cliOutput);
         Assert.Contains("65,536", cliOutput);
+        Assert.Contains("Modality", cliOutput);
+        Assert.Contains("text+image->text", cliOutput);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_ExtractsModalitiesFromModelsEndpoint()
+    {
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "openrouter-arch",
+                        context_length = 128000,
+                        architecture = new
+                        {
+                            modality = "text+image->text",
+                            input_modalities = new[] { "text", "image" },
+                            output_modalities = new[] { "text" }
+                        }
+                    },
+                    new
+                    {
+                        id = "modality-string-only",
+                        context_length = 32768,
+                        modality = "text+image+audio->text"
+                    },
+                    new
+                    {
+                        id = "flags-object",
+                        context_length = 16384,
+                        modalities = new
+                        {
+                            vision = true,
+                            audio = true
+                        }
+                    },
+                    new
+                    {
+                        id = "type-vlm",
+                        context_length = 32768,
+                        type = "vlm"
+                    },
+                    new
+                    {
+                        id = "type-embed",
+                        context_length = 8192,
+                        type = "embeddings"
+                    }
+                }
+            }));
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+        var backends = new List<BackendConfig>
+        {
+            new BackendConfig { Name = "Direct", BaseUrl = $"{GetServerUrl(mockServer)}/v1", Enabled = true }
+        };
+
+        (_, List<BackendModel> models) = await poller.PollAsync(backends, CancellationToken.None);
+
+        BackendModel arch = models.Single(m => m.Id == "openrouter-arch");
+        Assert.Equal("text+image->text", arch.Modality);
+        Assert.Equal(new[] { "text", "image" }, arch.InputModalities);
+        Assert.Equal(new[] { "text" }, arch.OutputModalities);
+
+        BackendModel stringOnly = models.Single(m => m.Id == "modality-string-only");
+        Assert.Equal("text+image+audio->text", stringOnly.Modality);
+        Assert.Equal(new[] { "text", "image", "audio" }, stringOnly.InputModalities);
+        Assert.Equal(new[] { "text" }, stringOnly.OutputModalities);
+
+        BackendModel flags = models.Single(m => m.Id == "flags-object");
+        Assert.Equal("text+image+audio->text", flags.Modality);
+        Assert.Equal(new[] { "text", "image", "audio" }, flags.InputModalities);
+
+        BackendModel vlm = models.Single(m => m.Id == "type-vlm");
+        Assert.Equal("text+image->text", vlm.Modality);
+        Assert.Equal(new[] { "text", "image" }, vlm.InputModalities);
+
+        BackendModel embed = models.Single(m => m.Id == "type-embed");
+        Assert.Equal("text->embeddings", embed.Modality);
+        Assert.Equal(new[] { "embeddings" }, embed.OutputModalities);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_EnrichesModalitiesFromLmStudioV0AndV1Fallback()
+    {
+        await using WebApplication v0Server = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "vision-model" },
+                    new { id = "text-model" },
+                    new { id = "embed-model" }
+                }
+            }));
+
+            app.MapGet("/api/v0/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "vision-model", type = "vlm", loaded_context_length = 32768 },
+                    new { id = "text-model", type = "llm", loaded_context_length = 65536 },
+                    new { id = "embed-model", type = "embeddings", max_context_length = 8192 }
+                }
+            }));
+        });
+        await v0Server.StartAsync();
+
+        await using WebApplication v1Server = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "lms-v1-vision" },
+                    new { id = "lms-v1-text" }
+                }
+            }));
+
+            app.MapGet("/api/v0/models", () => Results.NotFound());
+            app.MapGet("/api/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "lms-v1-vision",
+                        max_context_length = 32768,
+                        capabilities = new { vision = true, trained_for_tool_use = true }
+                    },
+                    new
+                    {
+                        id = "lms-v1-text",
+                        max_context_length = 65536,
+                        capabilities = new { vision = false }
+                    }
+                }
+            }));
+        });
+        await v1Server.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+
+        (_, List<BackendModel> v0Models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "LM Studio V0", BaseUrl = $"{GetServerUrl(v0Server)}/v1", Enabled = true }
+        }, CancellationToken.None);
+
+        Assert.Equal("text+image->text", v0Models.Single(m => m.Id == "vision-model").Modality);
+        Assert.Equal(32768, v0Models.Single(m => m.Id == "vision-model").ContextLength);
+        Assert.Equal("text->text", v0Models.Single(m => m.Id == "text-model").Modality);
+        Assert.Equal("text->embeddings", v0Models.Single(m => m.Id == "embed-model").Modality);
+
+        (_, List<BackendModel> v1Models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "LM Studio V1", BaseUrl = $"{GetServerUrl(v1Server)}/v1", Enabled = true }
+        }, CancellationToken.None);
+
+        Assert.Equal("text+image->text", v1Models.Single(m => m.Id == "lms-v1-vision").Modality);
+        Assert.Equal("text->text", v1Models.Single(m => m.Id == "lms-v1-text").Modality);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_EnrichesLlamaCppPropsModalitiesEvenWhenContextKnown()
+    {
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "gemma-mm",
+                        owned_by = "llamacpp",
+                        meta = new { n_ctx = 16384 }
+                    }
+                }
+            }));
+
+            app.MapGet("/props", () => Results.Json(new
+            {
+                default_generation_settings = new { n_ctx = 16384 },
+                modalities = new { vision = true, audio = true }
+            }));
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+
+        (_, List<BackendModel> models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "llama.cpp", BaseUrl = $"{GetServerUrl(mockServer)}/v1", Enabled = true }
+        }, CancellationToken.None);
+
+        BackendModel model = Assert.Single(models);
+        Assert.Equal(16384, model.ContextLength);
+        Assert.Equal("text+image+audio->text", model.Modality);
+        Assert.Equal(new[] { "text", "image", "audio" }, model.InputModalities);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_OllamaPsAndShowPreserveActiveContextAndAddModality()
+    {
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "loaded-vision:latest", owned_by = "library" },
+                    new { id = "info-vision:latest", owned_by = "library" }
+                }
+            }));
+
+            app.MapGet("/api/ps", () => Results.Json(new
+            {
+                models = new object[]
+                {
+                    new
+                    {
+                        name = "loaded-vision:latest",
+                        model = "loaded-vision:latest",
+                        context_length = 4096
+                    }
+                }
+            }));
+
+            app.MapPost("/api/show", async (HttpContext ctx) =>
+            {
+                using JsonDocument body = await JsonDocument.ParseAsync(ctx.Request.Body);
+                string modelName = body.RootElement.GetProperty("model").GetString() ?? string.Empty;
+
+                if (modelName == "loaded-vision:latest")
+                {
+                    return Results.Json(new
+                    {
+                        capabilities = new[] { "completion", "vision" },
+                        model_info = new Dictionary<string, object>
+                        {
+                            ["gemma4.context_length"] = 131072
+                        }
+                    });
+                }
+
+                return Results.Json(new
+                {
+                    model_info = new Dictionary<string, object>
+                    {
+                        ["qwen.context_length"] = 65536,
+                        ["qwen.vision.patch_size"] = 14
+                    }
+                });
+            });
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+
+        (_, List<BackendModel> models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "Ollama", BaseUrl = $"{GetServerUrl(mockServer)}/v1", Enabled = true }
+        }, CancellationToken.None);
+
+        BackendModel loadedVision = models.Single(m => m.Id == "loaded-vision:latest");
+        Assert.Equal(4096, loadedVision.ContextLength);
+        Assert.Equal("text+image->text", loadedVision.Modality);
+        Assert.Equal(new[] { "text", "image" }, loadedVision.InputModalities);
+
+        BackendModel infoVision = models.Single(m => m.Id == "info-vision:latest");
+        Assert.Equal(65536, infoVision.ContextLength);
+        Assert.Equal("text+image->text", infoVision.Modality);
+        Assert.Equal(new[] { "text", "image" }, infoVision.InputModalities);
     }
 
     private static WebApplication CreateMockApp(Action<WebApplication> configure)

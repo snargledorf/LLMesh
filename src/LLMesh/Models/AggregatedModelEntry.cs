@@ -14,4 +14,7 @@ public sealed class AggregatedModelEntry
     public long Created { get; set; }
     public int? ContextLength { get; set; }
     public int? MaxCompletionTokens { get; set; }
+    public string? Modality { get; set; }
+    public List<string>? InputModalities { get; set; }
+    public List<string>? OutputModalities { get; set; }
 }

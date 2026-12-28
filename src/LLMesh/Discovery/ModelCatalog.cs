@@ -129,7 +129,10 @@ public sealed class ModelCatalog(string localHostname)
                 BackendApiKey = localModel.ApiKey,
                 Created = localModel.Created,
                 ContextLength = localModel.ContextLength,
-                MaxCompletionTokens = localModel.MaxCompletionTokens
+                MaxCompletionTokens = localModel.MaxCompletionTokens,
+                Modality = localModel.Modality,
+                InputModalities = localModel.InputModalities != null ? new List<string>(localModel.InputModalities) : null,
+                OutputModalities = localModel.OutputModalities != null ? new List<string>(localModel.OutputModalities) : null
             });
         }
 
@@ -153,7 +156,10 @@ public sealed class ModelCatalog(string localHostname)
                     RemoteNodeBaseUrl = remote.TargetBaseUrl,
                     Created = meta?.Created ?? 0,
                     ContextLength = meta?.ContextLength,
-                    MaxCompletionTokens = meta?.MaxCompletionTokens
+                    MaxCompletionTokens = meta?.MaxCompletionTokens,
+                    Modality = meta?.Modality,
+                    InputModalities = meta?.InputModalities != null ? new List<string>(meta.InputModalities) : null,
+                    OutputModalities = meta?.OutputModalities != null ? new List<string>(meta.OutputModalities) : null
                 });
             }
         }
@@ -206,7 +212,10 @@ public sealed class ModelCatalog(string localHostname)
                         BackendApiKey = model.ApiKey,
                         Created = model.Created,
                         ContextLength = model.ContextLength,
-                        MaxCompletionTokens = model.MaxCompletionTokens
+                        MaxCompletionTokens = model.MaxCompletionTokens,
+                        Modality = model.Modality,
+                        InputModalities = model.InputModalities != null ? new List<string>(model.InputModalities) : null,
+                        OutputModalities = model.OutputModalities != null ? new List<string>(model.OutputModalities) : null
                     };
                 }
             }
@@ -235,7 +244,10 @@ public sealed class ModelCatalog(string localHostname)
                         RemoteNodeBaseUrl = remote.TargetBaseUrl,
                         Created = meta?.Created ?? 0,
                         ContextLength = meta?.ContextLength,
-                        MaxCompletionTokens = meta?.MaxCompletionTokens
+                        MaxCompletionTokens = meta?.MaxCompletionTokens,
+                        Modality = meta?.Modality,
+                        InputModalities = meta?.InputModalities != null ? new List<string>(meta.InputModalities) : null,
+                        OutputModalities = meta?.OutputModalities != null ? new List<string>(meta.OutputModalities) : null
                     };
                 }
             }
@@ -279,7 +291,10 @@ public sealed class ModelCatalog(string localHostname)
             RemoteNodeBaseUrl = source.RemoteNodeBaseUrl,
             Created = source.Created,
             ContextLength = source.ContextLength,
-            MaxCompletionTokens = source.MaxCompletionTokens
+            MaxCompletionTokens = source.MaxCompletionTokens,
+            Modality = source.Modality,
+            InputModalities = source.InputModalities != null ? new List<string>(source.InputModalities) : null,
+            OutputModalities = source.OutputModalities != null ? new List<string>(source.OutputModalities) : null
         };
     }
 
@@ -316,7 +331,10 @@ public sealed class ModelCatalog(string localHostname)
                 ApiKey = m.ApiKey,
                 Created = m.Created,
                 ContextLength = m.ContextLength,
-                MaxCompletionTokens = m.MaxCompletionTokens
+                MaxCompletionTokens = m.MaxCompletionTokens,
+                Modality = m.Modality,
+                InputModalities = m.InputModalities != null ? new List<string>(m.InputModalities) : null,
+                OutputModalities = m.OutputModalities != null ? new List<string>(m.OutputModalities) : null
             }).ToList(),
             RemoteModels = node.RemoteModels.Select(m => new RemoteModelMetadata
             {
@@ -325,7 +343,10 @@ public sealed class ModelCatalog(string localHostname)
                 Description = m.Description,
                 Created = m.Created,
                 ContextLength = m.ContextLength,
-                MaxCompletionTokens = m.MaxCompletionTokens
+                MaxCompletionTokens = m.MaxCompletionTokens,
+                Modality = m.Modality,
+                InputModalities = m.InputModalities != null ? new List<string>(m.InputModalities) : null,
+                OutputModalities = m.OutputModalities != null ? new List<string>(m.OutputModalities) : null
             }).ToList(),
             ModelIds = new List<string>(node.ModelIds),
             LastUpdated = node.LastUpdated
@@ -345,5 +366,8 @@ public sealed class ModelCatalog(string localHostname)
         public long Created { get; set; }
         public int? ContextLength { get; set; }
         public int? MaxCompletionTokens { get; set; }
+        public string? Modality { get; set; }
+        public List<string>? InputModalities { get; set; }
+        public List<string>? OutputModalities { get; set; }
     }
 }

@@ -43,6 +43,18 @@ public sealed class NodeModelMetadataDto
     [JsonPropertyName("max_completion_tokens")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? MaxCompletionTokens { get; set; }
+
+    [JsonPropertyName("modality")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Modality { get; set; }
+
+    [JsonPropertyName("input_modalities")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? InputModalities { get; set; }
+
+    [JsonPropertyName("output_modalities")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? OutputModalities { get; set; }
 }
 
 public sealed class MeshOverviewDto
@@ -101,4 +113,16 @@ public sealed class MeshModelSummaryDto
     [JsonPropertyName("context_length")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? ContextLength { get; set; }
+
+    [JsonPropertyName("modality")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Modality { get; set; }
+
+    [JsonPropertyName("input_modalities")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? InputModalities { get; set; }
+
+    [JsonPropertyName("output_modalities")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? OutputModalities { get; set; }
 }

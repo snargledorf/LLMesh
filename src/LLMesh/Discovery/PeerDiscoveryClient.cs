@@ -88,7 +88,10 @@ public sealed class PeerDiscoveryClient(
                     Description = detail.Description,
                     Created = detail.Created,
                     ContextLength = detail.ContextLength,
-                    MaxCompletionTokens = detail.MaxCompletionTokens
+                    MaxCompletionTokens = detail.MaxCompletionTokens,
+                    Modality = detail.Modality,
+                    InputModalities = detail.InputModalities != null ? new List<string>(detail.InputModalities) : null,
+                    OutputModalities = detail.OutputModalities != null ? new List<string>(detail.OutputModalities) : null
                 });
 
                 if (seenIds.Add(detail.Id))
