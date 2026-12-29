@@ -53,6 +53,8 @@ public sealed class StrataMetadataEnricher(HttpClient httpClient, ILogger logger
                 if (settings.TryGetProperty("params", out JsonElement genParams) &&
                     genParams.ValueKind == JsonValueKind.Object)
                     nPredict = JsonParsingHelper.TryReadPositiveIntProperty(genParams, "n_predict");
+
+                nPredict ??= JsonParsingHelper.TryReadPositiveIntProperty(settings, "n_predict");
             }
 
             ModalityInfo? propsModality = null;

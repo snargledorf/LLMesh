@@ -12,6 +12,7 @@ public sealed class BackendEnrichmentContext
     public bool HasNativeRootUrl => !string.IsNullOrWhiteSpace(NativeRootUrl);
     public bool HasExplicitType => !string.IsNullOrWhiteSpace(Backend.Type);
     public bool AnyMissingContextLength => Models.Any(m => !m.Model.ContextLength.HasValue);
+    public bool AnyMissingMaxCompletionTokens => Models.Any(m => !m.Model.MaxCompletionTokens.HasValue);
     public bool AnyMissingModality => Models.Any(m => !m.HasModality);
     public bool AnyOnlyTrainContext => Models.Any(m => m.OnlyTrainContext);
     public bool NeedsAnyEnrichment => Models.Any(m => !m.Model.ContextLength.HasValue || m.OnlyTrainContext || !m.HasModality);

@@ -18,7 +18,7 @@ public sealed class LlamaCppMetadataEnricher(HttpClient httpClient, ILogger logg
 
     public bool CanEnrich(BackendEnrichmentContext context)
     {
-        if (!context.HasNativeRootUrl || !context.NeedsAnyEnrichment)
+        if (!context.HasNativeRootUrl || (!context.NeedsAnyEnrichment && !context.AnyMissingMaxCompletionTokens))
             return false;
 
         if (context.HasExplicitType)
@@ -48,9 +48,17 @@ public sealed class LlamaCppMetadataEnricher(HttpClient httpClient, ILogger logg
                 return;
 
             int? activeCtx = null;
+            int? nPredict = null;
             if (doc.RootElement.TryGetProperty("default_generation_settings", out JsonElement settings) &&
                 settings.ValueKind == JsonValueKind.Object)
+            {
                 activeCtx = JsonParsingHelper.TryReadPositiveIntProperty(settings, "n_ctx");
+                if (settings.TryGetProperty("params", out JsonElement genParams) &&
+                    genParams.ValueKind == JsonValueKind.Object)
+                    nPredict = JsonParsingHelper.TryReadPositiveIntProperty(genParams, "n_predict");
+
+                nPredict ??= JsonParsingHelper.TryReadPositiveIntProperty(settings, "n_predict");
+            }
 
             ModalityInfo? propsModality = null;
             if (doc.RootElement.TryGetProperty("modalities", out JsonElement modalitiesElement) &&
@@ -64,6 +72,9 @@ public sealed class LlamaCppMetadataEnricher(HttpClient httpClient, ILogger logg
                     entry.Model.ContextLength = activeCtx.Value;
                     entry.OnlyTrainContext = false;
                 }
+
+                if (nPredict.HasValue && !entry.Model.MaxCompletionTokens.HasValue)
+                    entry.Model.MaxCompletionTokens = nPredict.Value;
 
                 if (propsModality != null && !entry.HasModality)
                 {

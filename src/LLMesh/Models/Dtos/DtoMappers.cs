@@ -164,6 +164,7 @@ public static class DtoMappers
                 OwnedBy = entry.Hostname,
                 IsLocal = entry.IsLocal,
                 ContextLength = entry.ContextLength,
+                MaxCompletionTokens = entry.MaxCompletionTokens,
                 Modality = FormatModality(entry.InputModalities, entry.OutputModalities, entry.Modality),
                 InputModalities = entry.InputModalities != null ? new List<string>(entry.InputModalities) : null,
                 OutputModalities = entry.OutputModalities != null ? new List<string>(entry.OutputModalities) : null

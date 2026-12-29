@@ -20,13 +20,13 @@ public sealed class LmStudioMetadataEnricher(HttpClient httpClient, ILogger logg
         if (!context.HasNativeRootUrl)
             return false;
 
-        if (!context.AnyMissingContextLength && !context.AnyMissingModality)
-            return false;
-
         if (context.HasExplicitType && !MatchesType(context.Backend.Type!) && !context.MatchesType("openai", "openai-compatible"))
             return false;
 
-        return true;
+        if (context.AnyMissingContextLength || context.AnyMissingModality)
+            return true;
+
+        return context.HasExplicitType && MatchesType(context.Backend.Type!) && context.AnyMissingMaxCompletionTokens;
     }
 
     public async Task EnrichAsync(BackendEnrichmentContext context, CancellationToken cancellationToken)
@@ -50,6 +50,7 @@ public sealed class LmStudioMetadataEnricher(HttpClient httpClient, ILogger logg
                 return;
 
             var contextById = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var maxCompletionById = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var modalityById = new Dictionary<string, ModalityInfo>(StringComparer.OrdinalIgnoreCase);
             var nameById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -63,10 +64,12 @@ public sealed class LmStudioMetadataEnricher(HttpClient httpClient, ILogger logg
                 string? displayName = JsonParsingHelper.TryReadNonEmptyString(item, "display_name");
                 int? baseCtx = JsonParsingHelper.TryReadPositiveIntProperty(item, "loaded_context_length")
                     ?? JsonParsingHelper.TryReadPositiveIntProperty(item, "max_context_length");
+                int? baseMaxCompletion = ExtractMaxCompletionTokens(item);
                 ModalityInfo? modality = ModalityParser.ExtractModality(item);
 
                 int? firstLoadedCtx = null;
-                var loadedInstances = new List<(string? InstanceId, int? ContextLength)>();
+                int? firstLoadedMaxCompletion = null;
+                var loadedInstances = new List<(string? InstanceId, int? ContextLength, int? MaxCompletionTokens)>();
                 if (item.TryGetProperty("loaded_instances", out JsonElement instancesElement) &&
                     instancesElement.ValueKind == JsonValueKind.Array)
                 {
@@ -77,28 +80,36 @@ public sealed class LmStudioMetadataEnricher(HttpClient httpClient, ILogger logg
 
                         string? instanceId = JsonParsingHelper.TryReadNonEmptyString(instance, "id");
                         int? instanceCtx = null;
+                        int? instanceMaxCompletion = null;
                         if (instance.TryGetProperty("config", out JsonElement configElement) &&
                             configElement.ValueKind == JsonValueKind.Object)
+                        {
                             instanceCtx = JsonParsingHelper.TryReadPositiveIntProperty(configElement, "context_length");
+                            instanceMaxCompletion = ExtractMaxCompletionTokens(configElement);
+                        }
 
                         if (!firstLoadedCtx.HasValue && instanceCtx.HasValue)
                             firstLoadedCtx = instanceCtx.Value;
 
-                        loadedInstances.Add((instanceId, instanceCtx));
+                        if (!firstLoadedMaxCompletion.HasValue && instanceMaxCompletion.HasValue)
+                            firstLoadedMaxCompletion = instanceMaxCompletion.Value;
+
+                        loadedInstances.Add((instanceId, instanceCtx, instanceMaxCompletion));
                     }
                 }
 
                 int? primaryCtx = firstLoadedCtx ?? baseCtx;
+                int? primaryMaxCompletion = firstLoadedMaxCompletion ?? baseMaxCompletion;
                 if (!string.IsNullOrWhiteSpace(key))
-                    RegisterMetadata(key, primaryCtx, modality, displayName, contextById, modalityById, nameById);
+                    RegisterMetadata(key, primaryCtx, primaryMaxCompletion, modality, displayName, contextById, maxCompletionById, modalityById, nameById);
 
                 if (!string.IsNullOrWhiteSpace(id))
-                    RegisterMetadata(id, primaryCtx, modality, displayName, contextById, modalityById, nameById);
+                    RegisterMetadata(id, primaryCtx, primaryMaxCompletion, modality, displayName, contextById, maxCompletionById, modalityById, nameById);
 
-                foreach ((string? instanceId, int? instanceCtx) in loadedInstances)
+                foreach ((string? instanceId, int? instanceCtx, int? instanceMaxCompletion) in loadedInstances)
                 {
                     if (!string.IsNullOrWhiteSpace(instanceId))
-                        RegisterMetadata(instanceId, instanceCtx ?? baseCtx, modality, displayName, contextById, modalityById, nameById);
+                        RegisterMetadata(instanceId, instanceCtx ?? baseCtx, instanceMaxCompletion ?? baseMaxCompletion, modality, displayName, contextById, maxCompletionById, modalityById, nameById);
                 }
             }
 
@@ -109,6 +120,9 @@ public sealed class LmStudioMetadataEnricher(HttpClient httpClient, ILogger logg
                     entry.Model.ContextLength = ctx;
                     entry.OnlyTrainContext = false;
                 }
+
+                if (!entry.Model.MaxCompletionTokens.HasValue && maxCompletionById.TryGetValue(entry.Model.Id, out int maxCompletion))
+                    entry.Model.MaxCompletionTokens = maxCompletion;
 
                 if (!entry.HasModality && modalityById.TryGetValue(entry.Model.Id, out ModalityInfo? modality))
                 {
@@ -130,17 +144,28 @@ public sealed class LmStudioMetadataEnricher(HttpClient httpClient, ILogger logg
         }
     }
 
+    private static int? ExtractMaxCompletionTokens(JsonElement obj)
+    {
+        return OpenAiModelParser.ExtractMaxCompletionTokens(obj)
+            ?? JsonParsingHelper.TryReadPositiveIntProperty(obj, "max_predicted_tokens");
+    }
+
     private static void RegisterMetadata(
         string identifier,
         int? contextLength,
+        int? maxCompletionTokens,
         ModalityInfo? modality,
         string? displayName,
         Dictionary<string, int> contextById,
+        Dictionary<string, int> maxCompletionById,
         Dictionary<string, ModalityInfo> modalityById,
         Dictionary<string, string> nameById)
     {
         if (contextLength.HasValue)
             contextById[identifier] = contextLength.Value;
+
+        if (maxCompletionTokens.HasValue)
+            maxCompletionById[identifier] = maxCompletionTokens.Value;
 
         if (modality != null)
             modalityById[identifier] = modality;
