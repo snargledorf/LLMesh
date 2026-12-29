@@ -461,6 +461,7 @@ public sealed class OpenRouterModelsTests
         {
             Ansi = AnsiSupport.No,
             ColorSystem = ColorSystemSupport.NoColors,
+            Enrichment = new ProfileEnrichment { UseDefaultEnrichers = false },
             Out = new AnsiConsoleOutput(writer)
         });
         console.Profile.Width = 140;
@@ -471,8 +472,18 @@ public sealed class OpenRouterModelsTests
         Assert.Equal(0, exitCode);
         Assert.Contains("Context", cliOutput);
         Assert.Contains("65,536", cliOutput);
+        Assert.Contains("Max Output", cliOutput);
+        Assert.Contains("8,192", cliOutput);
         Assert.Contains("Modality", cliOutput);
         Assert.Contains("text+image->text", cliOutput);
+
+        string meshJson = await directClient.GetStringAsync($"http://127.0.0.1:{gatewayPort}/_llmesh/mesh");
+        using JsonDocument meshDoc = JsonDocument.Parse(meshJson);
+        JsonElement meshModels = meshDoc.RootElement.GetProperty("models");
+        JsonElement meshRemote = meshModels.EnumerateArray().Single(m => m.GetProperty("id").GetString() == "qwen3-coder");
+        Assert.Equal(8192, meshRemote.GetProperty("max_completion_tokens").GetInt32());
+        JsonElement meshLegacy = meshModels.EnumerateArray().Single(m => m.GetProperty("id").GetString() == "legacy-model");
+        Assert.False(meshLegacy.TryGetProperty("max_completion_tokens", out _));
     }
 
     [Fact]
@@ -837,6 +848,396 @@ public sealed class OpenRouterModelsTests
         Assert.Equal(65536, infoVision.ContextLength);
         Assert.Equal("text+image->text", infoVision.Modality);
         Assert.Equal(new[] { "text", "image" }, infoVision.InputModalities);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_ExtractsMaxCompletionTokensFromAdditionalFieldsAndFallsThroughTopProvider()
+    {
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "max-output-tokens", max_output_tokens = 16384 },
+                    new { id = "output-token-limit", output_token_limit = 8192 },
+                    new { id = "output-token-limit-camel", outputTokenLimit = 4096 },
+                    new
+                    {
+                        id = "top-provider-null-fallthrough",
+                        top_provider = new { context_length = 128000, max_completion_tokens = (int?)null },
+                        limit = new { output = 12288 }
+                    },
+                    new
+                    {
+                        id = "top-provider-missing-fallthrough",
+                        top_provider = new { context_length = 64000 },
+                        per_request_limits = new { completion_tokens = 6144 }
+                    },
+                    new { id = "n-predict-direct", n_predict = 2048 },
+                    new { id = "meta-n-predict", meta = new { n_predict = 1024 } },
+                    new { id = "meta-max-output", meta = new { max_output_tokens = 3072 } },
+                    new { id = "zero-output", max_output_tokens = 0 },
+                    new { id = "negative-output", n_predict = -1 }
+                }
+            }));
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+
+        (_, List<BackendModel> models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "Custom", BaseUrl = $"{GetServerUrl(mockServer)}/v1", Enabled = true }
+        }, CancellationToken.None);
+
+        Assert.Equal(16384, models.Single(m => m.Id == "max-output-tokens").MaxCompletionTokens);
+        Assert.Equal(8192, models.Single(m => m.Id == "output-token-limit").MaxCompletionTokens);
+        Assert.Equal(4096, models.Single(m => m.Id == "output-token-limit-camel").MaxCompletionTokens);
+        Assert.Equal(12288, models.Single(m => m.Id == "top-provider-null-fallthrough").MaxCompletionTokens);
+        Assert.Equal(6144, models.Single(m => m.Id == "top-provider-missing-fallthrough").MaxCompletionTokens);
+        Assert.Equal(2048, models.Single(m => m.Id == "n-predict-direct").MaxCompletionTokens);
+        Assert.Equal(1024, models.Single(m => m.Id == "meta-n-predict").MaxCompletionTokens);
+        Assert.Equal(3072, models.Single(m => m.Id == "meta-max-output").MaxCompletionTokens);
+        Assert.Null(models.Single(m => m.Id == "zero-output").MaxCompletionTokens);
+        Assert.Null(models.Single(m => m.Id == "negative-output").MaxCompletionTokens);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_LlamaCppPropsEnrichesNPredictEvenWhenContextAndModalityKnown()
+    {
+        await using WebApplication paramsServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "llama-known-ctx-mod",
+                        owned_by = "llamacpp",
+                        meta = new { n_ctx = 16384 },
+                        architecture = new
+                        {
+                            modality = "text->text",
+                            input_modalities = new[] { "text" },
+                            output_modalities = new[] { "text" }
+                        }
+                    }
+                }
+            }));
+
+            app.MapGet("/props", () => Results.Json(new
+            {
+                default_generation_settings = new
+                {
+                    n_ctx = 16384,
+                    @params = new { n_predict = 4096 }
+                }
+            }));
+        });
+        await paramsServer.StartAsync();
+
+        await using WebApplication directFallbackServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[] { new { id = "llama-direct-npredict", owned_by = "llamacpp" } }
+            }));
+
+            app.MapGet("/props", () => Results.Json(new
+            {
+                default_generation_settings = new
+                {
+                    n_ctx = 8192,
+                    n_predict = 2048
+                }
+            }));
+        });
+        await directFallbackServer.StartAsync();
+
+        await using WebApplication unlimitedServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[] { new { id = "llama-unlimited", owned_by = "llamacpp" } }
+            }));
+
+            app.MapGet("/props", () => Results.Json(new
+            {
+                default_generation_settings = new
+                {
+                    n_ctx = 8192,
+                    @params = new { n_predict = -1 }
+                }
+            }));
+        });
+        await unlimitedServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+
+        (_, List<BackendModel> paramsModels) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "llama.cpp", BaseUrl = $"{GetServerUrl(paramsServer)}/v1", Enabled = true }
+        }, CancellationToken.None);
+        Assert.Equal(4096, Assert.Single(paramsModels).MaxCompletionTokens);
+
+        (_, List<BackendModel> fallbackModels) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "llama.cpp", BaseUrl = $"{GetServerUrl(directFallbackServer)}/v1", Enabled = true }
+        }, CancellationToken.None);
+        Assert.Equal(2048, Assert.Single(fallbackModels).MaxCompletionTokens);
+
+        (_, List<BackendModel> unlimitedModels) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "llama.cpp", BaseUrl = $"{GetServerUrl(unlimitedServer)}/v1", Enabled = true }
+        }, CancellationToken.None);
+        Assert.Null(Assert.Single(unlimitedModels).MaxCompletionTokens);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_OllamaShowEnrichesNumPredictAndIgnoresUnlimited()
+    {
+        await using WebApplication mockServer = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "known-ctx-mod:latest",
+                        owned_by = "library",
+                        context_length = 8192,
+                        architecture = new
+                        {
+                            modality = "text->text",
+                            input_modalities = new[] { "text" },
+                            output_modalities = new[] { "text" }
+                        }
+                    },
+                    new { id = "loaded-predict:latest", owned_by = "library" },
+                    new { id = "unlimited-neg1:latest", owned_by = "library" },
+                    new { id = "unlimited-neg2:latest", owned_by = "library" }
+                }
+            }));
+
+            app.MapGet("/api/ps", () => Results.Json(new
+            {
+                models = new object[]
+                {
+                    new { name = "loaded-predict:latest", model = "loaded-predict:latest", context_length = 4096 }
+                }
+            }));
+
+            app.MapPost("/api/show", async (HttpContext ctx) =>
+            {
+                using JsonDocument body = await JsonDocument.ParseAsync(ctx.Request.Body);
+                string modelName = body.RootElement.GetProperty("model").GetString() ?? string.Empty;
+
+                return modelName switch
+                {
+                    "known-ctx-mod:latest" => Results.Json(new
+                    {
+                        parameters = "temperature 0.7\nnum_predict 4096",
+                        capabilities = new[] { "completion" }
+                    }),
+                    "loaded-predict:latest" => Results.Json(new
+                    {
+                        parameters = "num_ctx 32768\nnum_predict 2048",
+                        capabilities = new[] { "completion" }
+                    }),
+                    "unlimited-neg1:latest" => Results.Json(new
+                    {
+                        parameters = "num_predict -1",
+                        capabilities = new[] { "completion" }
+                    }),
+                    _ => Results.Json(new
+                    {
+                        parameters = "num_predict -2",
+                        capabilities = new[] { "completion" }
+                    })
+                };
+            });
+        });
+        await mockServer.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+
+        (_, List<BackendModel> models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "Ollama", BaseUrl = $"{GetServerUrl(mockServer)}/v1", Enabled = true }
+        }, CancellationToken.None);
+
+        BackendModel knownCtxMod = models.Single(m => m.Id == "known-ctx-mod:latest");
+        Assert.Equal(8192, knownCtxMod.ContextLength);
+        Assert.Equal(4096, knownCtxMod.MaxCompletionTokens);
+
+        BackendModel loadedPredict = models.Single(m => m.Id == "loaded-predict:latest");
+        Assert.Equal(4096, loadedPredict.ContextLength);
+        Assert.Equal(2048, loadedPredict.MaxCompletionTokens);
+
+        Assert.Null(models.Single(m => m.Id == "unlimited-neg1:latest").MaxCompletionTokens);
+        Assert.Null(models.Single(m => m.Id == "unlimited-neg2:latest").MaxCompletionTokens);
+    }
+
+    [Fact]
+    public async Task LocalBackendPoller_LmStudioEnrichesMaxCompletionTokensFromV1AndV0()
+    {
+        await using WebApplication v1Server = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new
+                    {
+                        id = "qwen/qwen3-8b",
+                        context_length = 32768,
+                        architecture = new { modality = "text->text", input_modalities = new[] { "text" }, output_modalities = new[] { "text" } }
+                    },
+                    new { id = "qwen/qwen3-8b:2" },
+                    new { id = "qwen/qwen3-8b-base" }
+                }
+            }));
+
+            app.MapGet("/api/v1/models", () => Results.Json(new
+            {
+                models = new object[]
+                {
+                    new
+                    {
+                        type = "llm",
+                        key = "qwen/qwen3-8b",
+                        max_context_length = 131072,
+                        max_output_tokens = 8192,
+                        loaded_instances = new object[]
+                        {
+                            new
+                            {
+                                id = "qwen/qwen3-8b",
+                                config = new { context_length = 32768, max_predicted_tokens = 4096 }
+                            },
+                            new
+                            {
+                                id = "qwen/qwen3-8b:2",
+                                config = new { context_length = 65536 }
+                            }
+                        }
+                    },
+                    new
+                    {
+                        type = "llm",
+                        key = "qwen/qwen3-8b-base",
+                        max_context_length = 32768
+                    }
+                }
+            }));
+        });
+        await v1Server.StartAsync();
+
+        await using WebApplication v0Server = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[] { new { id = "v0-model" } }
+            }));
+
+            app.MapGet("/api/v1/models", () => Results.NotFound());
+            app.MapGet("/api/v0/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "v0-model", type = "llm", loaded_context_length = 16384, max_predicted_tokens = 2048 }
+                }
+            }));
+        });
+        await v0Server.StartAsync();
+
+        using var httpClient = new HttpClient();
+        var poller = new LocalBackendPoller(httpClient, NullLogger<LocalBackendPoller>.Instance);
+
+        (_, List<BackendModel> v1Models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "LM Studio", Type = "lmstudio", BaseUrl = $"{GetServerUrl(v1Server)}/v1", Enabled = true }
+        }, CancellationToken.None);
+
+        Assert.Equal(4096, v1Models.Single(m => m.Id == "qwen/qwen3-8b").MaxCompletionTokens);
+        Assert.Equal(8192, v1Models.Single(m => m.Id == "qwen/qwen3-8b:2").MaxCompletionTokens);
+        Assert.Null(v1Models.Single(m => m.Id == "qwen/qwen3-8b-base").MaxCompletionTokens);
+
+        (_, List<BackendModel> v0Models) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "LM Studio V0", Type = "lmstudio", BaseUrl = $"{GetServerUrl(v0Server)}/v1", Enabled = true }
+        }, CancellationToken.None);
+
+        Assert.Equal(2048, Assert.Single(v0Models).MaxCompletionTokens);
+    }
+
+    [Fact]
+    public async Task EndToEnd_DiscoveredOutputLimitsAppearInGatewayAndInboundV1Models()
+    {
+        await using WebApplication mockBackend = CreateMockApp(app =>
+        {
+            app.MapGet("/v1/models", () => Results.Json(new
+            {
+                @object = "list",
+                data = new object[]
+                {
+                    new { id = "with-limit", max_output_tokens = 8192, context_length = 65536 },
+                    new { id = "without-limit", context_length = 32768 }
+                }
+            }));
+        });
+        await mockBackend.StartAsync();
+
+        using var directClient = new HttpClient();
+        var poller = new LocalBackendPoller(directClient, NullLogger<LocalBackendPoller>.Instance);
+        (List<string> onlineBackends, List<BackendModel> discoveredModels) = await poller.PollAsync(new List<BackendConfig>
+        {
+            new BackendConfig { Name = "Mock", BaseUrl = $"{GetServerUrl(mockBackend)}/v1", Enabled = true }
+        }, CancellationToken.None);
+
+        var catalog = new ModelCatalog("local-host");
+        catalog.UpdateLocalNode(new NodeStatus
+        {
+            Hostname = "local-host",
+            IsLocal = true,
+            IsOnline = true,
+            OnlineBackends = onlineBackends,
+            LocalModels = discoveredModels,
+            ModelIds = discoveredModels.Select(m => m.Id).ToList()
+        });
+
+        var proxyService = new StreamingProxyService(directClient, directClient, NullLogger<StreamingProxyService>.Instance);
+        await using WebApplication gateway = LLMeshHostBuilder.BuildGatewayApp(0, catalog, proxyService, LogLevel.Warning);
+        await using WebApplication inbound = LLMeshHostBuilder.BuildInboundMeshApp(0, catalog, proxyService, LogLevel.Warning);
+        await gateway.StartAsync();
+        await inbound.StartAsync();
+
+        foreach (string endpointUrl in new[] { $"{GetServerUrl(gateway)}/v1/models", $"{GetServerUrl(inbound)}/v1/models" })
+        {
+            string json = await directClient.GetStringAsync(endpointUrl);
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement data = doc.RootElement.GetProperty("data");
+
+            JsonElement withLimit = data.EnumerateArray().Single(m => m.GetProperty("id").GetString() == "with-limit");
+            Assert.Equal(8192, withLimit.GetProperty("top_provider").GetProperty("max_completion_tokens").GetInt32());
+
+            JsonElement withoutLimit = data.EnumerateArray().Single(m => m.GetProperty("id").GetString() == "without-limit");
+            Assert.False(withoutLimit.GetProperty("top_provider").TryGetProperty("max_completion_tokens", out _));
+        }
     }
 
     private static WebApplication CreateMockApp(Action<WebApplication> configure)

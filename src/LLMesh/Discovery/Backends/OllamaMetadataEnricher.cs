@@ -24,13 +24,13 @@ public sealed class OllamaMetadataEnricher(HttpClient httpClient, ILogger logger
         if (!context.HasNativeRootUrl)
             return false;
 
-        if (!context.AnyMissingContextLength && !context.AnyMissingModality)
-            return false;
-
         if (context.HasExplicitType && !MatchesType(context.Backend.Type!) && !context.MatchesType("openai", "openai-compatible"))
             return false;
 
-        return true;
+        if (context.AnyMissingContextLength || context.AnyMissingModality)
+            return true;
+
+        return context.AnyMissingMaxCompletionTokens && LooksLikeOllama(context);
     }
 
     public async Task EnrichAsync(BackendEnrichmentContext context, CancellationToken cancellationToken)
@@ -42,14 +42,17 @@ public sealed class OllamaMetadataEnricher(HttpClient httpClient, ILogger logger
         if (context.AnyMissingContextLength)
             ollamaConfirmed = await TryEnrichFromPsAsync(context.Models, rootUrl, apiKey, cancellationToken);
 
-        bool looksLikeOllama =
-            ollamaConfirmed ||
-            (context.HasExplicitType && MatchesType(context.Backend.Type!)) ||
+        bool looksLikeOllama = ollamaConfirmed || LooksLikeOllama(context);
+
+        if (looksLikeOllama && (context.AnyMissingContextLength || context.AnyMissingModality || context.AnyMissingMaxCompletionTokens))
+            await TryEnrichFromShowAsync(context.Models, rootUrl, apiKey, cancellationToken);
+    }
+
+    private bool LooksLikeOllama(BackendEnrichmentContext context)
+    {
+        return (context.HasExplicitType && MatchesType(context.Backend.Type!)) ||
             context.Models.Any(p => string.Equals(p.OwnedBy, "library", StringComparison.OrdinalIgnoreCase)) ||
             context.Backend.Name.Contains("ollama", StringComparison.OrdinalIgnoreCase);
-
-        if (looksLikeOllama && (context.AnyMissingContextLength || context.AnyMissingModality))
-            await TryEnrichFromShowAsync(context.Models, rootUrl, apiKey, cancellationToken);
     }
 
     private async Task<bool> TryEnrichFromPsAsync(
@@ -111,7 +114,7 @@ public sealed class OllamaMetadataEnricher(HttpClient httpClient, ILogger logger
         CancellationToken cancellationToken)
     {
         List<DiscoveredModelEntry> targets = parsedModels
-            .Where(p => !p.Model.ContextLength.HasValue || !p.HasModality)
+            .Where(p => !p.Model.ContextLength.HasValue || !p.HasModality || !p.Model.MaxCompletionTokens.HasValue)
             .ToList();
 
         if (targets.Count == 0)
@@ -140,11 +143,13 @@ public sealed class OllamaMetadataEnricher(HttpClient httpClient, ILogger logger
                         return;
 
                     int? parsedCtx = ParseShowContextLength(doc.RootElement);
+                    int? parsedMaxCompletion = ParseShowMaxCompletionTokens(doc.RootElement);
                     ModalityInfo? parsedModality = ParseShowModality(doc.RootElement);
 
                     var info = new OllamaShowMetadata
                     {
                         ContextLength = parsedCtx,
+                        MaxCompletionTokens = parsedMaxCompletion,
                         Modality = parsedModality?.Modality,
                         InputModalities = parsedModality?.InputModalities,
                         OutputModalities = parsedModality?.OutputModalities
@@ -177,6 +182,9 @@ public sealed class OllamaMetadataEnricher(HttpClient httpClient, ILogger logger
             entry.Model.ContextLength = info.ContextLength.Value;
             entry.OnlyTrainContext = false;
         }
+
+        if (!entry.Model.MaxCompletionTokens.HasValue && info.MaxCompletionTokens.HasValue)
+            entry.Model.MaxCompletionTokens = info.MaxCompletionTokens.Value;
 
         if (!entry.HasModality && !string.IsNullOrWhiteSpace(info.Modality))
         {
@@ -233,24 +241,9 @@ public sealed class OllamaMetadataEnricher(HttpClient httpClient, ILogger logger
         if (root.ValueKind != JsonValueKind.Object)
             return null;
 
-        if (root.TryGetProperty("parameters", out JsonElement parametersElement) &&
-            parametersElement.ValueKind == JsonValueKind.String)
-        {
-            string? parameters = parametersElement.GetString();
-            if (!string.IsNullOrWhiteSpace(parameters))
-            {
-                foreach (string rawLine in parameters.Split('\n'))
-                {
-                    string line = rawLine.Trim();
-                    string[] parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                    if (parts.Length >= 2 &&
-                        string.Equals(parts[0], "num_ctx", StringComparison.OrdinalIgnoreCase) &&
-                        int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int numCtx) &&
-                        numCtx > 0)
-                        return numCtx;
-                }
-            }
-        }
+        int? numCtx = TryParsePositiveParameter(root, "num_ctx");
+        if (numCtx.HasValue)
+            return numCtx.Value;
 
         if (root.TryGetProperty("model_info", out JsonElement modelInfo) &&
             modelInfo.ValueKind == JsonValueKind.Object)
@@ -269,9 +262,42 @@ public sealed class OllamaMetadataEnricher(HttpClient httpClient, ILogger logger
         return null;
     }
 
+    private static int? ParseShowMaxCompletionTokens(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
+
+        return TryParsePositiveParameter(root, "num_predict");
+    }
+
+    private static int? TryParsePositiveParameter(JsonElement root, string parameterName)
+    {
+        if (root.TryGetProperty("parameters", out JsonElement parametersElement) &&
+            parametersElement.ValueKind == JsonValueKind.String)
+        {
+            string? parameters = parametersElement.GetString();
+            if (!string.IsNullOrWhiteSpace(parameters))
+            {
+                foreach (string rawLine in parameters.Split('\n'))
+                {
+                    string line = rawLine.Trim();
+                    string[] parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length >= 2 &&
+                        string.Equals(parts[0], parameterName, StringComparison.OrdinalIgnoreCase) &&
+                        int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) &&
+                        value > 0)
+                        return value;
+                }
+            }
+        }
+
+        return null;
+    }
+
     private sealed class OllamaShowMetadata
     {
         public int? ContextLength { get; set; }
+        public int? MaxCompletionTokens { get; set; }
         public string? Modality { get; set; }
         public List<string>? InputModalities { get; set; }
         public List<string>? OutputModalities { get; set; }

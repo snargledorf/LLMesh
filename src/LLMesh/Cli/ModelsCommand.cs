@@ -46,6 +46,7 @@ public sealed class ModelsCommand(HttpClient httpClient, IAnsiConsole console) :
         table.AddColumn("Owned By");
         table.AddColumn("Route");
         table.AddColumn("Context");
+        table.AddColumn("Max Output");
         table.AddColumn("Modality");
         table.AddColumn("Upstream ID");
 
@@ -53,12 +54,14 @@ public sealed class ModelsCommand(HttpClient httpClient, IAnsiConsole console) :
         {
             string routeMarkup = model.IsLocal ? "[green]local[/]" : "[cyan]remote[/]";
             string contextText = model.ContextLength.HasValue ? model.ContextLength.Value.ToString("N0") : "-";
+            string maxOutputText = model.MaxCompletionTokens.HasValue ? model.MaxCompletionTokens.Value.ToString("N0") : "-";
             string modalityText = !string.IsNullOrWhiteSpace(model.Modality) ? model.Modality : "-";
             table.AddRow(
                 Markup.Escape(model.Id),
                 Markup.Escape(model.OwnedBy),
                 routeMarkup,
                 Markup.Escape(contextText),
+                Markup.Escape(maxOutputText),
                 Markup.Escape(modalityText),
                 Markup.Escape(model.UpstreamModelId));
         }
